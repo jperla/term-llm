@@ -8,14 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/term-llm/term-llm/internal/app/serve/mcpweb"
 	"github.com/term-llm/term-llm/internal/config"
 	"github.com/term-llm/term-llm/internal/llm/core"
 	"github.com/term-llm/term-llm/internal/llm/engine"
@@ -27,6 +27,28 @@ import (
 
 const runServeMCPHandlerTestServerEnv = mcptest.ChildEnv
 
+type serveMCPGreetParams struct {
+	Name string `json:"name"`
+}
+
+// newServeMCPHTTPTestServer starts an in-process Streamable HTTP MCP server
+// exposing the same "greet" tool as mcptest's stdio subprocess, avoiding the
+// ~100ms per-spawn cost of re-execing the test binary in policy/selection tests.
+func newServeMCPHTTPTestServer(t *testing.T) internalmcp.ServerConfig {
+	t.Helper()
+	server := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "serve-mcp-handler-test", Version: "v0.0.1"}, nil)
+	sdkmcp.AddTool(server, &sdkmcp.Tool{Name: "greet", Description: "say hi"}, func(ctx context.Context, req *sdkmcp.CallToolRequest, args serveMCPGreetParams) (*sdkmcp.CallToolResult, any, error) {
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "hi " + args.Name}}}, nil, nil
+	})
+	handler := sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server { return server }, &sdkmcp.StreamableHTTPOptions{Stateless: true})
+	ts := httptest.NewServer(handler)
+	t.Cleanup(func() {
+		ts.CloseClientConnections()
+		ts.Close()
+	})
+	return internalmcp.ServerConfig{Type: "http", URL: ts.URL}
+}
+
 func writeServeMCPConfig(t *testing.T, servers map[string]internalmcp.ServerConfig) {
 	t.Helper()
 	mcptest.WriteConfig(t, servers)
@@ -34,7 +56,7 @@ func writeServeMCPConfig(t *testing.T, servers map[string]internalmcp.ServerConf
 
 func newServeMCPTestStore(t *testing.T) session.Store {
 	t.Helper()
-	store, err := session.NewStore(session.Config{Enabled: true, Path: filepath.Join(t.TempDir(), "sessions.db")})
+	store, err := session.NewStore(session.Config{Enabled: true, Path: ":memory:"})
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -78,9 +100,9 @@ func newServeMCPHandlerTestServer(t *testing.T, store session.Store) (*serveServ
 	return &serveServer{sessionMgr: mgr, store: store}, &created
 }
 
-func decodeServeMCPResponse(t *testing.T, rr *httptest.ResponseRecorder) serveMCPSessionResponse {
+func decodeServeMCPResponse(t *testing.T, rr *httptest.ResponseRecorder) mcpweb.SessionResponse {
 	t.Helper()
-	var resp serveMCPSessionResponse
+	var resp mcpweb.SessionResponse
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response %q: %v", rr.Body.String(), err)
 	}
@@ -272,12 +294,7 @@ func TestHandleSessionMCPPatchEnablesServerAndRegistersTools(t *testing.T) {
 
 func TestRuntimeForRequestRestoresPersistedMCPSelection(t *testing.T) {
 	writeServeMCPConfig(t, map[string]internalmcp.ServerConfig{
-		"greeter": {
-			Command: os.Args[0],
-			Env: map[string]string{
-				runServeMCPHandlerTestServerEnv: "1",
-			},
-		},
+		"greeter": newServeMCPHTTPTestServer(t),
 	})
 	store := newServeMCPTestStore(t)
 	if err := store.Create(context.Background(), &session.Session{
@@ -601,7 +618,7 @@ func TestHandleSessionMCPPatchKeepsAuthRequiredSelection(t *testing.T) {
 			servers := map[string]internalmcp.ServerConfig{"protected": {URL: protected.URL}}
 			selection := []string{"protected"}
 			if mixed {
-				servers["greeter"] = internalmcp.ServerConfig{Command: os.Args[0], Env: map[string]string{runServeMCPHandlerTestServerEnv: "1"}}
+				servers["greeter"] = newServeMCPHTTPTestServer(t)
 				selection = []string{"greeter", "protected"}
 			}
 			writeServeMCPConfig(t, servers)
@@ -622,7 +639,7 @@ func TestHandleSessionMCPPatchKeepsAuthRequiredSelection(t *testing.T) {
 			if !reflect.DeepEqual(resp.Enabled, selection) {
 				t.Fatalf("enabled = %v, want %v", resp.Enabled, selection)
 			}
-			var authView *serveMCPServerView
+			var authView *mcpweb.ServerView
 			for i := range resp.Servers {
 				if resp.Servers[i].Name == "protected" {
 					authView = &resp.Servers[i]

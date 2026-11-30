@@ -959,7 +959,7 @@ func (rt *serveRuntime) restorePersistedHistory(ctx context.Context, sess *sessi
 	}
 	rt.history = llmMsgs
 	rt.historyPersisted = true
-	if rt.inputs.Load() != nil {
+	if rt.inputs.Load() != nil || !rt.borrowedEngine { // Durable API continuations have no UI selection.
 		applyPersistedContextEstimate(rt.engine, sess)
 	}
 	return true
@@ -1756,7 +1756,7 @@ func (rt *serveRuntime) runOnce(ctx context.Context, stateful bool, replaceHisto
 	defer restoreAllowedTools()
 	rt.Touch()
 	persisted := rt.ensurePersistedSession(ctx, req.SessionID, inputMessages)
-	if stateful && rt.store != nil && req.SessionID != "" && !persisted {
+	if rt.store != nil && req.SessionID != "" && !persisted {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return serveRunResult{}, fmt.Errorf("%w: %w", errServeSessionPersistence, ctxErr)
 		}
@@ -1805,20 +1805,6 @@ func (rt *serveRuntime) runOnce(ctx context.Context, stateful bool, replaceHisto
 		}
 	}()
 
-	if stateful {
-		initialBoundary := make([]core.Message, 0, len(baseHistory)+len(inputMessages)+1)
-		if rt.systemPrompt != "" && !containsSystemMessage(baseHistory) && !containsSystemMessage(inputMessages) {
-			initialBoundary = append(initialBoundary, core.SystemText(rt.systemPrompt))
-		}
-		initialBoundary = append(initialBoundary, baseHistory...)
-		initialBoundary = append(initialBoundary, inputMessages...)
-		// The run is committed but not yet observable through hasActiveRun, so
-		// publishing branchable state here would let a side question branch a
-		// session this run is about to resume. Publish the messages and the
-		// provider identity only; the next completed turn republishes state.
-		rt.advanceSideQuestionTranscript(initialBoundary)
-	}
-
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 	runCtx, activeModel, activeEffort := rt.prepareRunContext(runCtx, collaborationBinding, &req)
@@ -1848,18 +1834,8 @@ func (rt *serveRuntime) runOnce(ctx context.Context, stateful bool, replaceHisto
 		}
 	}()
 
-	messages := make([]core.Message, 0, len(baseHistory)+len(inputMessages)+1)
-	systemPromptInjected := rt.systemPrompt != "" && !containsSystemMessage(baseHistory) && !containsSystemMessage(inputMessages)
-	if systemPromptInjected {
-		messages = append(messages, core.SystemText(rt.systemPrompt))
-	}
-	messages = append(messages, baseHistory...)
-	messages = append(messages, inputMessages...)
-
-	req.Messages = messages
-	if selected := rt.inputs.Load(); selected != nil {
-		req.Messages = session.ProjectSelectedSessionPrompt(req.Messages, selected.Prompt)
-	}
+	messages, systemPromptInjected := rt.turnMessages(baseHistory, inputMessages)
+	req.Messages = rt.projectSessionPrompt(messages)
 	// The runtime's restored session/worktree binding is authoritative for both
 	// local tools and local CLI providers. Keep caller-supplied values only when
 	// this runtime has no explicit base directory.
@@ -1874,7 +1850,10 @@ func (rt *serveRuntime) runOnce(ctx context.Context, stateful bool, replaceHisto
 	rt.configureContextManagementForRequest(req)
 
 	persistence := newServeRunPersistence(rt, req.SessionID, turnIndex, runSpec, baseHistory, inputMessages, systemPromptInjected, injectedPlatform)
-	persistence.persistInitial(ctx, replacingExistingHistory)
+	if !persistence.persistInitial(ctx, replacingExistingHistory) {
+		rt.persistRunError(ctx, req.SessionID, persisted, errServeSessionPersistence)
+		return serveRunResult{}, errServeSessionPersistence
+	}
 	persistence.mu.Lock()
 	initialBoundaryPublished := true
 	if run := responseRunFromContext(runCtx); run != nil && persistence.appendOnlyPersisted {
@@ -1887,6 +1866,7 @@ func (rt *serveRuntime) runOnce(ctx context.Context, stateful bool, replaceHisto
 			rt.historyPersisted = true
 		}
 		if !persistence.initialPersisted || !initialBoundaryPublished {
+			rt.persistRunError(ctx, req.SessionID, persisted, errServeSessionPersistence)
 			return serveRunResult{}, errServeSessionPersistence
 		}
 		if activityReservation != nil {
@@ -1895,6 +1875,11 @@ func (rt *serveRuntime) runOnce(ctx context.Context, stateful bool, replaceHisto
 			}
 			activityCommitted = true
 		}
+	}
+	if stateful {
+		// Side questions see only durable input. Publish the messages and provider
+		// identity, not branchable state; the next completed turn republishes it.
+		rt.advanceSideQuestionTranscript(messages)
 	}
 
 	if err := rt.acceptResponseEffortChange(ctx, req.SessionID); err != nil {
@@ -1933,6 +1918,8 @@ func (rt *serveRuntime) runOnce(ctx context.Context, stateful bool, replaceHisto
 	// results or steering and reset the pending assistant at the turn boundary.
 	rt.engine.SetTurnCompletedCallback(persistence.turnCompleted)
 	defer rt.engine.SetTurnCompletedCallback(nil)
+	rt.engine.SetUsageCheckpointCallback(persistence.usageCheckpoint)
+	defer rt.engine.SetUsageCheckpointCallback(nil)
 
 	// Safety net: on error exits, retry incremental writes without replacing
 	// already-durable rows. If text arrived before any callback fired, retain it

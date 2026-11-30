@@ -1,19 +1,23 @@
-import type {
-  ChartGroup,
-  ChartRange,
-  MoneyTimeline,
-  TimelineScope,
-  TimelineSeries,
-} from '../src/api/proxy-timeline';
+import type { ChartGroup, MoneyTimeline, TimelineSeries } from '../src/api/proxy-timeline';
 import { button, el } from './dom';
 import { moneyAmount } from './home';
-import { breakdownLimit, breakdownView, shareRows, type ShareRow } from './timeline-breakdown';
+import {
+  amountNodes,
+  breakdownLimit,
+  breakdownView,
+  shareRows,
+  type ShareRow,
+} from './timeline-breakdown';
+import { calendarContext, type TimelineLoad } from './timeline-calendar-data';
+import { dateISO, dayCount, localDay, rangeLabel, validDates } from './timeline-dates';
 import { drawChart } from './timeline-chart';
 import { groupingLabels, periodLabels, timelineControls } from './timeline-controls';
 import { scopeAction, scopeHint, scopeQuery, scopeRoots, type ScopeStep } from './timeline-drill';
 import { timelineScopeView } from './timeline-scope';
 import { defaultTimelinePrefs, type TimelinePrefs } from './timeline-prefs';
-import { timelineTooltip } from './timeline-tooltip';
+import { timelineDetail, type DetailColumn } from './timeline-detail';
+import { timelinePeek, type PeekRow } from './timeline-peek';
+import { isTimelineWarming, retryTimeline, timelineWork } from './timeline-retry';
 import { aggregateTokenMix, tokenMixText, tokenMixView } from './timeline-tokens';
 
 const palette = ['#5b5bd6', '#10a37f', '#3b82f6', '#a78bfa', '#d3800f', '#75859b'];
@@ -57,7 +61,7 @@ function summarize<T>(
 /** `initial` was loaded with the supplied preferences; standalone callers default to Total. */
 export function timelineView(
   initial: MoneyTimeline,
-  load: (range: ChartRange, group: ChartGroup, scope?: TimelineScope) => Promise<MoneyTimeline>,
+  load: TimelineLoad,
   prefs?: TimelinePrefs,
   onChange?: (prefs: TimelinePrefs) => void,
   details?: HTMLElement[],
@@ -71,11 +75,19 @@ export function timelineView(
   let scopeBar: HTMLElement | undefined;
   let data = initial;
   let currency = 'USD';
-  let selected = -1;
-  let hoverSelection = false;
+  /** Interval whose details are pinned under the chart. */
+  let pinned = -1;
+  /** Interval previewed by pointer or keyboard focus. */
+  let hovered = -1;
+  let leaveTimer: ReturnType<typeof setTimeout> | undefined;
+  /** A tap pins details directly; it should not also open the hover preview. */
+  let touching = false;
+  let enterTimer: ReturnType<typeof setTimeout> | undefined;
+  let entered: unknown[] = [];
+  let intervalLabel: (index: number) => string = () => '';
   let restoringFocus = false;
-  let sequence = 0;
   let phase: 'ready' | 'loading' | 'failed' = 'ready';
+  let warming = false;
   const uid = `timeline-bars-${++chartSequence}`;
   const colourGroups: Partial<Record<ChartGroup, Map<string, string>>> = {};
   function colour(key: string): string {
@@ -99,6 +111,7 @@ export function timelineView(
 
   const view = el('div');
   view.className = 'timeline';
+  const startWork = timelineWork(view);
   const titleText = document.createTextNode('');
   const period = el('span');
   period.className = 'timeline-period';
@@ -116,14 +129,29 @@ export function timelineView(
   const planNote = el('small', 'Plan estimates aren’t charges.');
   const summary = el('div', title, totalRow, planNote);
   summary.className = 'timeline-summary';
-  const controls = timelineControls(change, reset);
+  const controls = timelineControls(change, reset, () => {
+    const calendarCurrency = currency;
+    return calendarContext(
+      data,
+      calendarCurrency,
+      (micros) => moneyAmount(micros, calendarCurrency),
+      load,
+      scopeQuery(steps),
+    );
+  });
   const heading = el('div', summary, controls.view);
   heading.className = 'timeline-heading';
   const plot = el('div');
   plot.className = 'timeline-plot';
-  const tooltip = timelineTooltip(() => dismiss(true));
-  plot.append(tooltip.view);
-  const body = el('div', plot);
+  const peek = timelinePeek();
+  plot.append(peek.view);
+  const detail = timelineDetail({
+    dismiss: () => dismiss(true),
+    step: (delta) => pin(pinned + delta),
+  });
+  const main = el('div', plot, detail.view);
+  main.className = 'timeline-main';
+  const body = el('div', main);
   body.className = 'timeline-body';
   const timezone = el('span');
   timezone.className = 'timeline-timezone';
@@ -251,7 +279,11 @@ export function timelineView(
     const change = (current.amount - baseline) / baseline;
     const label = comparison.format(change);
     delta.dataset.direction = change > 0 ? 'up' : change < 0 ? 'down' : 'same';
-    const prior = data.range === 'today' ? 'yesterday' : `prior ${periodLabels[data.range]}`;
+    const span = validDates(data, localDay(new Date(), data.timezone));
+    const prior =
+      data.range === 'today'
+        ? 'yesterday'
+        : `prior ${span ? `${dayCount(span)} days` : periodLabels[data.range]}`;
     delta.textContent = `${label} vs ${prior}`;
     delta.hidden = false;
   }
@@ -263,56 +295,108 @@ export function timelineView(
   function bar(index: number): SVGGElement | null {
     return plot.querySelector<SVGGElement>(`[data-bucket="${index}"]`);
   }
-  function inspect(index: number, refresh = false) {
-    if (index === selected && !refresh) return;
-    selected = index;
+  function mark() {
     for (const slot of plot.querySelectorAll<SVGGElement>('[data-bucket]')) {
-      const active = Number(slot.dataset.bucket) === index;
-      slot.classList.toggle('selected', active);
-      slot.setAttribute('aria-pressed', String(active));
+      const index = Number(slot.dataset.bucket);
+      slot.classList.toggle('hovered', index === hovered);
+      slot.classList.toggle('selected', index === pinned);
+      slot.setAttribute('aria-pressed', String(index === pinned));
     }
-    const bucket = data.buckets[index];
-    const target = bar(index);
-    if (!bucket || !target || phase !== 'ready') {
-      tooltip.hide();
-      return;
-    }
-    // Hover ranks this interval, independently of the range-wide stack and rail.
-    const ranked = [...bucket.series].sort(
+  }
+  // Each interval ranks its own contributors, independently of the range-wide stack and rail.
+  function rankInterval(series: TimelineSeries[]) {
+    return [...series].sort(
       (a, b) =>
         (value(b) ?? -1) - (value(a) ?? -1) ||
         a.label.localeCompare(b.label) ||
         a.key.localeCompare(b.key),
     );
-    const detail = (row: TimelineSeries) => {
+  }
+  function intervalTotal(series: TimelineSeries[]): string | undefined {
+    const sum = summarize(series, value, unknown, estimated);
+    return sum.amount === undefined ? undefined : qualified(sum.amount, sum.unknown, sum.estimated);
+  }
+  function hover(index: number) {
+    clearTimeout(leaveTimer);
+    hovered = index;
+    mark();
+    const bucket = data.buckets[index];
+    const target = bar(index);
+    if (!bucket || !target || phase !== 'ready') {
+      peek.hide();
+      return;
+    }
+    const rows: PeekRow[] = rankInterval(bucket.series).flatMap((row) => {
       const amount = value(row);
-      const missing = unknown(row);
-      const plan = hasPlanEstimate(row) ? cost(row)?.plan_estimate_micros : undefined;
-      return {
-        series: row,
-        amount:
-          amount === undefined && settings.metric === 'cost' && row.plan && !missing
-            ? 'Plan activity'
-            : qualified(amount, missing, estimated(row)),
-        notes: [
-          ...(settings.metric === 'tokens' ? [tokenMixText(aggregateTokenMix([row]))] : []),
-          ...(plan === undefined ? [] : [`${format(plan)} plan estimate`]),
-          ...(missing ? [incompleteData(missing)] : []),
-          ...(settings.metric === 'cost' && row.plan
-            ? [`${row.plan.toLocaleString()} plan ${row.plan === 1 ? 'request' : 'requests'}`]
-            : []),
-        ],
-      };
+      return amount !== undefined && amount > 0
+        ? [
+            {
+              key: row.key,
+              label: row.label,
+              amount: qualified(amount, unknown(row), estimated(row)),
+            },
+          ]
+        : [];
+    });
+    const total =
+      intervalTotal(bucket.series) ?? (bucket.series.length ? 'Not measured' : 'No activity');
+    peek.show(plot, target, intervalLabel(index), total, rows, colour);
+  }
+  function unhover() {
+    clearTimeout(leaveTimer);
+    hovered = -1;
+    mark();
+    peek.hide();
+  }
+  function detailColumns(): DetailColumn[] {
+    return settings.metric === 'cost'
+      ? [
+          { label: 'Plan estimate' },
+          { label: 'Incomplete', warn: true },
+          { label: 'Plan requests' },
+        ]
+      : [{ label: 'Token mix' }, { label: 'Incomplete', warn: true }];
+  }
+  function detailRow(row: TimelineSeries) {
+    const amount = value(row);
+    const missing = unknown(row);
+    const plan = hasPlanEstimate(row) ? cost(row)?.plan_estimate_micros : undefined;
+    const count = (n: number) => (n ? n.toLocaleString() : undefined);
+    return {
+      series: row,
+      amount:
+        amount === undefined && settings.metric === 'cost' && row.plan && !missing
+          ? 'Plan activity'
+          : qualified(amount, missing, estimated(row)),
+      cells:
+        settings.metric === 'cost'
+          ? [plan === undefined ? undefined : format(plan), count(missing), count(row.plan)]
+          : [tokenMixText(aggregateTokenMix([row])), count(missing)],
     };
-    const sum = summarize(bucket.series, value, unknown, estimated);
-    tooltip.show(
-      plot,
-      target,
-      target.getAttribute('aria-label') || bucket.label,
-      ranked,
-      detail,
+  }
+  function pin(index: number) {
+    const bucket = data.buckets[index];
+    const target = bar(index);
+    pinned = bucket && target && phase === 'ready' ? index : -1;
+    mark();
+    if (!bucket || !target || pinned === -1) {
+      detail.hide();
+      return;
+    }
+    detail.show(
+      {
+        heading: target.getAttribute('aria-label') || bucket.label,
+        total: intervalTotal(bucket.series),
+        nameLabel: groupingLabels[settings.group].replace(/^By (.)/, (_, first: string) =>
+          first.toUpperCase(),
+        ),
+        amountLabel: settings.metric === 'cost' ? 'Cost' : 'Tokens',
+        columns: detailColumns(),
+        rows: rankInterval(bucket.series).map(detailRow),
+        hasPrevious: index > 0,
+        hasNext: index < data.buckets.length - 1,
+      },
       colour,
-      sum.amount === undefined ? undefined : qualified(sum.amount, sum.unknown, sum.estimated),
     );
   }
   function focusBar(index: number) {
@@ -321,34 +405,64 @@ export function timelineView(
     restoringFocus = false;
   }
   function dismiss(restore: boolean) {
-    hoverSelection = false;
-    if (restore) focusBar(selected);
-    inspect(-1);
+    const index = pinned;
+    pin(-1);
+    if (restore) focusBar(index);
   }
   plot.addEventListener('pointerleave', (event) => {
     if (event.relatedTarget instanceof Node && plot.contains(event.relatedTarget)) return;
-    if (hoverSelection) dismiss(tooltip.view.contains(document.activeElement));
+    // A short grace period keeps a sweep across the plot edge from blinking the card.
+    clearTimeout(leaveTimer);
+    leaveTimer = setTimeout(unhover, 120);
+  });
+  plot.addEventListener('pointerdown', (event) => {
+    touching = event.pointerType === 'touch';
+  });
+  plot.addEventListener('focusout', (event) => {
+    if (!(event.relatedTarget instanceof Node && plot.contains(event.relatedTarget))) unhover();
   });
   view.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && selected !== -1) {
-      event.preventDefault();
-      event.stopPropagation();
-      dismiss(tooltip.view.contains(document.activeElement));
-    }
+    touching = false;
+    if (event.key !== 'Escape' || (pinned === -1 && hovered === -1)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (pinned === -1) unhover();
+    else dismiss(detail.view.contains(document.activeElement));
+  });
+  // Pointing at or focusing a rail row spotlights that series across the chart.
+  function spotlight(key: string | undefined) {
+    plot.classList.toggle('timeline-spotlight', key !== undefined);
+    for (const segment of plot.querySelectorAll<SVGElement>('.timeline-stack rect'))
+      segment.classList.toggle('timeline-spotlit', segment.dataset.series === key);
+  }
+  function railRow(target: EventTarget | null): HTMLElement | null {
+    return target instanceof Element
+      ? target.closest<HTMLElement>('.timeline-breakdown [data-series-key]')
+      : null;
+  }
+  body.addEventListener('pointerover', (event) =>
+    spotlight(railRow(event.target)?.dataset.seriesKey),
+  );
+  body.addEventListener('pointerleave', () => spotlight(undefined));
+  body.addEventListener('focusin', (event) => spotlight(railRow(event.target)?.dataset.seriesKey));
+  body.addEventListener('focusout', (event) => {
+    if (!railRow(event.relatedTarget)) spotlight(undefined);
   });
 
   function replacePlot(content: Element) {
     const current = plot.firstElementChild;
-    if (current && current !== tooltip.view) current.replaceWith(content);
+    if (current && current !== peek.view) current.replaceWith(content);
     else plot.prepend(content);
   }
   function draw() {
     const ready = phase === 'ready';
     const currencies = ready ? data.currencies : [];
-    currency =
+    const nextCurrency =
       settings.currency && currencies.includes(settings.currency)
         ? settings.currency
         : (currencies[0] ?? 'USD');
+    if (nextCurrency !== currency) controls.closeCalendar();
+    currency = nextCurrency;
     controls.update(
       settings,
       currencies,
@@ -363,7 +477,10 @@ export function timelineView(
     const includesPlan = all.some(hasPlanEstimate);
     titleText.data =
       settings.metric === 'tokens' ? 'Tokens' : includesPlan ? 'Cost incl. plan estimates' : 'Cost';
-    period.textContent = ` · ${periodLabels[ready ? data.range : settings.range]}`;
+    const currentRange = ready ? data : settings;
+    const periodText =
+      currentRange.range === 'custom' ? rangeLabel(currentRange) : periodLabels[currentRange.range];
+    period.textContent = ` · ${periodText}`;
     planNote.hidden = !includesPlan;
     const summary = summarize(all, value, unknown, estimated);
     const invalidCurrency = settings.metric === 'cost' && !/^[A-Z]{3}$/.test(currency);
@@ -387,7 +504,9 @@ export function timelineView(
         phase === 'loading'
           ? 'Loading chart…'
           : phase === 'failed'
-            ? 'Chart unavailable.'
+            ? warming
+              ? 'History is still being indexed. Try a shorter range or retry shortly.'
+              : 'Chart unavailable.'
             : unsafe
               ? 'Amount unavailable'
               : 'No proxy activity in this date range.',
@@ -398,15 +517,25 @@ export function timelineView(
           ? el(
               'div',
               message,
+              ...(warming
+                ? [
+                    button('Use 7 days', () =>
+                      change({ range: '7d', from: undefined, to: undefined }),
+                    ),
+                  ]
+                : []),
               button('Retry chart', () => void reload()),
             )
           : message;
       replacePlot(content);
-      if (body.lastElementChild !== plot) body.lastElementChild?.remove();
-      inspect(-1, true);
+      if (body.lastElementChild !== main) body.lastElementChild?.remove();
+      pin(-1);
+      unhover();
       return;
     }
-    total.textContent = qualified(summary.amount, summary.unknown, summary.estimated);
+    total.replaceChildren(
+      ...amountNodes(qualified(summary.amount, summary.unknown, summary.estimated)),
+    );
     updateDelta(summary, includesPlan);
     const showTokenMix = settings.metric === 'tokens';
     if (showTokenMix) mixSlot.append(tokenMixView(aggregateTokenMix(all)));
@@ -429,7 +558,7 @@ export function timelineView(
     const rail = breakdownView(
       rows,
       groupingLabels[settings.group],
-      periodLabels[data.range],
+      periodText,
       colour,
       (row) => qualified(row.amount, row.unknown, row.estimated),
       (returnFocus?.group === settings.group &&
@@ -463,7 +592,10 @@ export function timelineView(
     }
     returnFocus = undefined;
 
-    const hourly = data.range === 'today';
+    const hourly = data.grain === 'hour' || (!data.grain && data.range === 'today');
+    const weekly = data.grain === 'week';
+    const finalToday =
+      data.range !== 'custom' || data.to === dateISO(localDay(new Date(), data.timezone));
     const date = new Intl.DateTimeFormat(undefined, {
       day: 'numeric',
       month: 'short',
@@ -475,6 +607,22 @@ export function timelineView(
       ...(hourly ? { hour: 'numeric', minute: '2-digit' } : { day: 'numeric', month: 'short' }),
       timeZone: data.timezone,
     });
+    const weekday = new Intl.DateTimeFormat(undefined, {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+      timeZone: data.timezone,
+    });
+    const last = data.buckets.length - 1;
+    // The server ends the final interval at the moment it answered: it is in progress.
+    intervalLabel = (index) => {
+      const bucket = data.buckets[index];
+      if (!bucket) return '';
+      if (weekly) return `Week of ${weekday.format(new Date(bucket.start))}`;
+      if (!hourly) return weekday.format(new Date(bucket.start));
+      const end = index === last && finalToday ? 'now' : axis.format(new Date(bucket.end));
+      return `${axis.format(new Date(bucket.start))} – ${end}`;
+    };
     const currencyTick = new Intl.NumberFormat(undefined, {
       style: 'currency',
       currency,
@@ -494,40 +642,37 @@ export function timelineView(
           : compactNumber.format(amount),
       ariaLabel: `${settings.metric === 'cost' ? `${currency} cost` : 'Tokens'} over time · ${data.timezone}`,
       bucketLabel: (start) => date.format(new Date(start)),
-      axisLabel: (start, last) => {
-        const label = axis.format(new Date(start));
-        return last && !hourly && label === axis.format(new Date(data.end)) ? 'Today' : label;
+      axisLabel: (bucket, final) => {
+        if (final && hourly && finalToday) return { text: 'Now', current: true };
+        const label = axis.format(new Date(bucket.start));
+        const today = !weekly && final && finalToday && label === axis.format(new Date(data.end));
+        return { text: today ? 'Today' : label, current: today };
       },
       unit: 1,
       uid,
     });
     for (const slot of chart.querySelectorAll<SVGGElement>('[data-bucket]')) {
       const index = Number(slot.dataset.bucket);
-      // Layout changes (including dismissing the card) can generate pointerenter
-      // without pointer motion. Only actual movement should open a hover card.
+      // Layout changes can generate pointerenter without pointer motion, so
+      // only actual movement previews an interval. Touch previews by tapping.
       slot.addEventListener('pointermove', (event) => {
-        if (event.pointerType === 'touch' || index === selected) return;
-        hoverSelection = true;
-        inspect(index);
+        if (event.pointerType === 'touch') return;
+        if (index === hovered) clearTimeout(leaveTimer);
+        else hover(index);
       });
       slot.addEventListener('focus', () => {
-        if (restoringFocus) return;
-        hoverSelection = false;
-        inspect(index);
+        if (!restoringFocus && !touching) hover(index);
       });
-      slot.addEventListener('click', () => {
-        hoverSelection = false;
-        inspect(index);
-      });
+      slot.addEventListener('click', () => pin(index === pinned ? -1 : index));
       slot.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
-          hoverSelection = false;
-          inspect(index);
+          pin(index === pinned ? -1 : index);
         } else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
           event.preventDefault();
           const count = data.buckets.length;
           const next = (index + (event.key === 'ArrowRight' ? 1 : -1) + count) % count;
+          if (pinned !== -1) pin(next);
           bar(next)?.focus();
         }
       });
@@ -535,40 +680,68 @@ export function timelineView(
     const focused = plot.contains(document.activeElement)
       ? document.activeElement?.getAttribute('data-bucket')
       : null;
+    // Animate bars in for new data or a new measure, but not for a resize.
+    const shown = [data, settings.metric, currency];
+    if (shown.some((part, index) => part !== entered[index])) {
+      entered = shown;
+      view.classList.add('timeline-enter');
+      clearTimeout(enterTimer);
+      enterTimer = setTimeout(() => view.classList.remove('timeline-enter'), 1600);
+    }
     replacePlot(chart);
+    spotlight(undefined);
+    unhover();
     if (focused != null) focusBar(Number(focused));
-    inspect(selected, true);
+    pin(pinned);
   }
 
   async function reload() {
-    const current = ++sequence;
+    const { signal, finish } = startWork();
     phase = 'loading';
-    selected = -1;
-    hoverSelection = false;
+    warming = false;
+    pinned = -1;
+    hovered = -1;
     view.setAttribute('aria-busy', 'true');
     draw();
     try {
+      const { range, group, from, to } = settings;
       const scope = scopeQuery(steps);
-      const next = await (scope
-        ? load(settings.range, settings.group, scope)
-        : load(settings.range, settings.group));
-      if (current !== sequence) return;
+      const dates = range === 'custom' && from && to ? { from, to } : undefined;
+      const next = await retryTimeline(
+        signal,
+        () => load(range, group, scope, dates, signal),
+        () => {
+          if (!view.isConnected) return;
+          warming = true;
+          phase = 'failed';
+          view.setAttribute('aria-busy', 'false');
+          draw();
+        },
+      );
+      if (!view.isConnected) return;
       data = next;
       phase = 'ready';
       draw();
-    } catch {
-      if (current !== sequence) return;
+    } catch (error) {
+      if (signal.aborted || !view.isConnected) return;
+      const stillWarming = isTimelineWarming(error);
+      if (warming && stillWarming) return;
+      warming = stillWarming;
       phase = 'failed';
       draw();
     } finally {
-      if (current === sequence) view.setAttribute('aria-busy', 'false');
+      if (!signal.aborted) view.setAttribute('aria-busy', 'false');
+      finish();
     }
   }
   function apply(next: TimelinePrefs, options: { reload?: boolean; retry?: boolean } = {}) {
-    const needsData =
-      options.reload || next.range !== settings.range || next.group !== settings.group;
+    const rangeChanged =
+      next.range !== settings.range || next.from !== settings.from || next.to !== settings.to;
+    // A calendar spend series is scoped to the drill path at open time.
+    if (options.reload) controls.closeCalendar();
+    const needsData = options.reload || rangeChanged || next.group !== settings.group;
     if (
-      next.range !== settings.range ||
+      rangeChanged ||
       next.group !== settings.group ||
       next.metric !== settings.metric ||
       next.currency !== settings.currency

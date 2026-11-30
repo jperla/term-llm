@@ -38,6 +38,12 @@ Remote administration requires a stable HTTPS hostname and explicit enrollment.
 
 A provider is a stored entry with a unique name, a display label, and one or
 more routes. Use the exact name, not the label or family, in `proxy.providers`.
+The admin UI also names providers by this name (client lists, approval
+checkboxes and usage); the label is only a description shown beside it, because
+several providers can share a preset's default label, such as `anthropic` and
+`anthropic-work` both labelled **Anthropic**. The cost timeline's provider
+grouping shows route names, so a multi-route provider such as `chatgpt` can
+appear as `chatgpt` and `chatgpt-backend`.
 Presets group routes that share a key or account: for example, Exa REST and Exa
 MCP are two routes of provider `exa`. Each provider belongs to one family:
 **Inference**, **Search**, **Media**, **Embeddings** or **Classification**. The
@@ -831,11 +837,31 @@ Historic estimates keep their original price; old unpriced history is not
 automatically repriced. Subscription fees and savings are not inferred; estimates
 exclude taxes, discounts, credits and fees.
 
+On **Home**, choose **Custom** beside Today, 7d and 30d to compare up to 400
+local calendar days. Use the quick picks, click or drag between two days,
+Shift-click to extend a range, or click a month name to select that month.
+Use arrow keys to move within the calendar and Enter or Space to select dates.
+You can also type `YYYY-MM-DD`, `Nov 3`, or `3 Nov` (numeric slash dates are
+ambiguous and not accepted). The calendar's spend bars and preview use the
+selected currency and active client, provider and model filters. The chart shows
+hours for one day, days for 2–62 days, and local Monday-start weeks for longer
+ranges. Today is in progress; earlier end dates include the full day.
+
+The timeline endpoint accepts `range=custom&from=YYYY-MM-DD&to=YYYY-MM-DD`
+with an optional `timezone` and `grain=day`. Dates are inclusive, cannot end in
+the future, and must span at most 400 days. The endpoint does not clamp API
+queries to retained history; the calendar limits selection to available dates and
+the latest 400 local days. Responses include `grain`, `history_start` (the first
+retained timestamp, or `null`), and the requested `from` and `to` for custom
+ranges. The custom prior window covers the same number of local dates immediately
+before `from` and is omitted without covering history.
+
 The request ledger shows model, client, normalized total input/output, cache-read
-share, duration and price. If no model was reported, the row shows the method and
-path. If token usage is unavailable, it shows bytes in and out when recorded.
+share, duration and price. If neither a served nor requested model is observed,
+the row shows the method and path. If token usage is unavailable, it shows bytes in and out when recorded.
 Byte sizes are abbreviated; hover for exact counts. Dates and times use the
-browser timezone. Expand a row for reported token counters and technical details.
+browser timezone. Expand a row for reported counters, requested settings and
+response facts.
 Missing values are not zero. Total input includes
 cached tokens exactly once across provider conventions. Repeated unmeasured HTTP
 errors collapse within each page; expand ×N to inspect individual requests.
@@ -853,6 +879,27 @@ up to 1,000 matching metadata records, never bodies, query strings, arbitrary
 headers or secret values. Admission commits before dispatch; incomplete outcomes
 remain unknown. Requests default to 30-day retention; financial history is separate.
 Path redaction cannot detect arbitrary secrets: avoid sensitive path identifiers.
+
+### Request insights
+
+On routes with `usage: auto`, **Requests** shows a positive thinking-token subline
+and requested effort when observed. Open a request to see **Requested** settings
+(model, thinking/budget, output cap, sampling and supported tool/cache controls),
+**Response** facts (served model/tier, finite finish reasons and usage), and the
+request metadata. These sections are immediately visible; raw payload capture
+retains its separate explicit access controls.
+
+Request settings are passively extracted only from recognized HTTP JSON inference
+bodies within a 1 MiB/depth-64 budget, without extra provider calls or tokenization.
+Unsupported/encoded/oversized/partial bodies and old history are not evidence of
+provider defaults. Zero and false remain explicit values. Settings never supply
+pricing inputs or replace the served model. Metadata history/export includes no
+new prompts, bodies, tool names/schemas, cache keys, or upstream identifiers.
+
+Thinking is included in OpenAI output counts, but additional to Gemini candidate
+output. Cache-write TTL subcounts are not added to their parent. Unknown counts
+are not zero, partial counts remain lower bounds, and **First byte** is not TTFT.
+WebSocket request-setting correlation and token-rate measurements are not supported.
 
 ## Configuration
 
@@ -1126,6 +1173,13 @@ owns. Custom labels, provider IDs, URLs, grants, and credentials stay as they
 are. If you use operator YAML, you can update its `label` fields yourself;
 the proxy does not rewrite the file. Back up your state before upgrading:
 older binaries reject the newer schema marker.
+
+### Home timeline rollups (schema v12)
+
+The upgrade leaves frozen money evidence unchanged. The proxy builds its local
+chart index in the background, newest intervals first. Long chart requests can
+briefly return “History is still being indexed”; retry or use a shorter range.
+Back up state before upgrading; a v11 proxy will not open v12 state for writes.
 
 ### Debug payload capture
 

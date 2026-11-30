@@ -19,9 +19,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	runapproval "github.com/term-llm/term-llm/internal/app/runtime/approval"
+	servejobs "github.com/term-llm/term-llm/internal/app/serve/jobs"
+	"github.com/term-llm/term-llm/internal/app/serve/uiasset"
 	"github.com/term-llm/term-llm/internal/config"
 	"github.com/term-llm/term-llm/internal/llm"
 	"github.com/term-llm/term-llm/internal/llm/core"
@@ -828,7 +831,7 @@ func TestQueueAgentCombinedWebJobsCreatesJob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("queued job was not created: %v", err)
 	}
-	var runnerConfig JobsV2LLMConfig
+	var runnerConfig servejobs.LLMConfig
 	if err := json.Unmarshal(job.RunnerConfig, &runnerConfig); err != nil {
 		t.Fatalf("decode runner config: %v", err)
 	}
@@ -1231,7 +1234,7 @@ func TestHandleUI_NoncanonicalAssetNamesDoNotGrowCache(t *testing.T) {
 	name := uiBuildAsset(t, "dist/app.js")
 	countEntries := func() int {
 		n := 0
-		uiPrecompressedAssets.Range(func(any, any) bool { n++; return true })
+		uiasset.PrecompressedAssets.Range(func(any, any) bool { n++; return true })
 		return n
 	}
 	get := func(target string) int {
@@ -1348,18 +1351,18 @@ func TestHandleUI_ServiceWorkerVersionsShellCache(t *testing.T) {
 
 func TestUiAssetCacheReusesGzipAcrossRequests(t *testing.T) {
 	data := []byte("compressible content for cache test: " + strings.Repeat("abcdefgh", 64))
-	e1 := uiGetOrBuildEntry(data, true)
-	e2 := uiGetOrBuildEntry(data, true)
+	e1 := uiasset.GetOrBuildEntry(data, true)
+	e2 := uiasset.GetOrBuildEntry(data, true)
 	if e1 != e2 {
 		t.Fatal("expected same *uiAssetCacheEntry pointer on repeated call with same content")
 	}
-	if e1.etag == "" {
+	if e1.ETag == "" {
 		t.Fatal("expected non-empty ETag")
 	}
-	if len(e1.compressed) == 0 {
+	if len(e1.Compressed) == 0 {
 		t.Fatal("expected non-empty compressed bytes")
 	}
-	zr, err := gzip.NewReader(bytes.NewReader(e1.compressed))
+	zr, err := gzip.NewReader(bytes.NewReader(e1.Compressed))
 	if err != nil {
 		t.Fatalf("gzip.NewReader: %v", err)
 	}
@@ -1373,8 +1376,8 @@ func TestUiAssetCacheReusesGzipAcrossRequests(t *testing.T) {
 	}
 	// Non-compressible entry (different data) must have nil compressed bytes.
 	nonCompData := []byte("binary-like content for non-compressible test")
-	e3 := uiGetOrBuildEntry(nonCompData, false)
-	if e3.compressed != nil {
+	e3 := uiasset.GetOrBuildEntry(nonCompData, false)
+	if e3.Compressed != nil {
 		t.Fatal("expected nil compressed bytes for non-compressible entry")
 	}
 }
@@ -2230,57 +2233,71 @@ func (p *serveSessionBlockingCleanupProvider) unblock() {
 }
 
 func TestServeSessionManager_GetOrCreateSingleFactoryCall(t *testing.T) {
-	var calls int32
-	manager := newServeSessionManager(time.Minute, 10, func(ctx context.Context) (*serveRuntime, error) {
-		atomic.AddInt32(&calls, 1)
-		time.Sleep(25 * time.Millisecond)
-		rt := &serveRuntime{}
-		rt.Touch()
-		return rt, nil
-	})
-	defer manager.Close()
-
-	const workers = 12
-	results := make(chan *serveRuntime, workers)
-	errs := make(chan error, workers)
-
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go func() {
-			defer wg.Done()
-			rt, err := manager.GetOrCreate(context.Background(), "same-id")
-			if err != nil {
-				errs <- err
-				return
+	synctest.Test(t, func(t *testing.T) {
+		var calls int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		manager := newServeSessionManager(time.Minute, 10, func(ctx context.Context) (*serveRuntime, error) {
+			if atomic.AddInt32(&calls, 1) == 1 {
+				close(entered)
 			}
-			results <- rt
-		}()
-	}
-	wg.Wait()
-	close(results)
-	close(errs)
+			<-release
+			rt := &serveRuntime{}
+			rt.Touch()
+			return rt, nil
+		})
+		defer manager.Close()
 
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("GetOrCreate error: %v", err)
-		}
-	}
+		const workers = 12
+		results := make(chan *serveRuntime, workers)
+		errs := make(chan error, workers)
+		started := make(chan struct{}, workers)
 
-	var first *serveRuntime
-	for rt := range results {
-		if first == nil {
-			first = rt
-			continue
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				started <- struct{}{}
+				rt, err := manager.GetOrCreate(context.Background(), "same-id")
+				if err != nil {
+					errs <- err
+					return
+				}
+				results <- rt
+			}()
 		}
-		if rt != first {
-			t.Fatalf("expected all calls to return same runtime pointer")
+		for i := 0; i < workers; i++ {
+			<-started
 		}
-	}
+		<-entered
+		synctest.Wait() // All concurrent callers are now blocked behind creation.
+		close(release)
+		wg.Wait()
+		close(results)
+		close(errs)
 
-	if got := atomic.LoadInt32(&calls); got != 1 {
-		t.Fatalf("factory calls = %d, want 1", got)
-	}
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("GetOrCreate error: %v", err)
+			}
+		}
+
+		var first *serveRuntime
+		for rt := range results {
+			if first == nil {
+				first = rt
+				continue
+			}
+			if rt != first {
+				t.Fatalf("expected all calls to return same runtime pointer")
+			}
+		}
+
+		if got := atomic.LoadInt32(&calls); got != 1 {
+			t.Fatalf("factory calls = %d, want 1", got)
+		}
+	})
 }
 
 func TestServeSessionManager_EvictExpiredSkipsActiveRun(t *testing.T) {
@@ -3712,57 +3729,63 @@ func TestInterruptMessage_DeliveryControlsFastClassifier(t *testing.T) {
 }
 
 func TestInterruptMessage_DeduplicatesConcurrentRetry(t *testing.T) {
-	eng := engine.NewEngine(mockprovider.NewMockProvider("eng"), nil)
-	fastProvider := mockprovider.NewMockProvider("classifier")
-	fastProvider.AddTurn(mockprovider.MockTurn{Text: "steer", Delay: 100 * time.Millisecond})
-	rt := &serveRuntime{engine: eng}
-	state := &runtimeInterruptState{cancel: func() {}, done: make(chan struct{})}
-	rt.setActiveInterrupt(state)
-	defer rt.clearActiveInterrupt(state)
+	synctest.Test(t, func(t *testing.T) {
+		eng := engine.NewEngine(mockprovider.NewMockProvider("eng"), nil)
+		mockClassifier := mockprovider.NewMockProvider("classifier")
+		mockClassifier.AddTurn(mockprovider.MockTurn{Text: "steer"})
+		fastProvider := newGatedFirstTurnProvider(mockClassifier)
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(fastProvider.release) }) }
+		t.Cleanup(unblock)
+		rt := &serveRuntime{engine: eng}
+		state := &runtimeInterruptState{cancel: func() {}, done: make(chan struct{})}
+		rt.setActiveInterrupt(state)
+		defer rt.clearActiveInterrupt(state)
 
-	type result struct {
-		action   engine.InterruptAction
-		replayed bool
-		err      error
-	}
-	results := make(chan result, 2)
-	call := func() {
-		action, replayed, err := rt.InterruptMessage(
-			context.Background(),
-			core.UserText("please incorporate this"),
-			"please incorporate this",
-			"web-concurrent-1",
-			fastProvider,
-			interruptDeliveryAuto,
-		)
-		results <- result{action: action, replayed: replayed, err: err}
-	}
+		type result struct {
+			action   engine.InterruptAction
+			replayed bool
+			err      error
+		}
+		results := make(chan result, 2)
+		call := func() {
+			action, replayed, err := rt.InterruptMessage(
+				context.Background(),
+				core.UserText("please incorporate this"),
+				"please incorporate this",
+				"web-concurrent-1",
+				fastProvider,
+				interruptDeliveryAuto,
+			)
+			results <- result{action: action, replayed: replayed, err: err}
+		}
 
-	go call()
-	deadline := time.Now().Add(time.Second)
-	for fastProvider.CurrentTurn() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if fastProvider.CurrentTurn() != 1 {
-		t.Fatal("first interrupt never reached classifier")
-	}
-	go call()
+		go call()
+		select {
+		case <-fastProvider.entered:
+		case <-time.After(time.Second):
+			t.Fatal("first interrupt never reached classifier")
+		}
+		go call()
+		synctest.Wait() // The retry must enter deduplication before classification finishes.
+		unblock()
 
-	first := <-results
-	second := <-results
-	if first.err != nil || second.err != nil {
-		t.Fatalf("interrupt errors = %v, %v", first.err, second.err)
-	}
-	if first.action != engine.InterruptSteer || second.action != engine.InterruptSteer {
-		t.Fatalf("actions = %v, %v, want steer", first.action, second.action)
-	}
-	if first.replayed == second.replayed {
-		t.Fatalf("replayed flags = %v, %v, want exactly one replay", first.replayed, second.replayed)
-	}
-	if got := fastProvider.CurrentTurn(); got != 1 {
-		t.Fatalf("classifier calls = %d, want 1", got)
-	}
-	if pending := eng.ListPendingSteering(); len(pending) != 1 {
-		t.Fatalf("pending steering = %d, want 1", len(pending))
-	}
+		first := <-results
+		second := <-results
+		if first.err != nil || second.err != nil {
+			t.Fatalf("interrupt errors = %v, %v", first.err, second.err)
+		}
+		if first.action != engine.InterruptSteer || second.action != engine.InterruptSteer {
+			t.Fatalf("actions = %v, %v, want steer", first.action, second.action)
+		}
+		if first.replayed == second.replayed {
+			t.Fatalf("replayed flags = %v, %v, want exactly one replay", first.replayed, second.replayed)
+		}
+		if got := fastProvider.CurrentTurn(); got != 1 {
+			t.Fatalf("classifier calls = %d, want 1", got)
+		}
+		if pending := eng.ListPendingSteering(); len(pending) != 1 {
+			t.Fatalf("pending steering = %d, want 1", len(pending))
+		}
+	})
 }

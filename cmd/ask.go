@@ -50,7 +50,8 @@ var (
 	// Skills flag
 	askSkills string
 	// Session resume flag
-	askResume string
+	askResume        string
+	askSessionOrigin string
 )
 
 var askCmd = &cobra.Command{
@@ -122,13 +123,14 @@ func init() {
 	askCmd.Flags().BoolVar(&askPorcelain, "porcelain", false, "Output plain text without tool status lines (implies --text)")
 	askCmd.Flags().BoolVar(&askJSON, "json", false, "Emit JSONL event stream on stdout (one event per line, implies --text)")
 	askCmd.Flags().BoolVar(&askProgressive, "progressive", false, "Enable progressive execution with persisted best-so-far progress")
-	askCmd.Flags().DurationVar(&askTimeout, "timeout", 0, "Set a hard deadline for the run (used by progressive execution for finalization budget)")
+	askCmd.Flags().DurationVar(&askTimeout, "timeout", 0, "Set a hard deadline for the run; outside --progressive, reaching it is an error (progressive uses it as the finalization budget)")
 	askCmd.Flags().StringVar(&askStopWhen, "stop-when", "", "Progressive stop condition: done or timeout (defaults to done in progressive mode)")
 	askCmd.Flags().StringVar(&askContinueWith, "continue-with", "", "Custom continuation prompt for progressive timeout mode")
 	askCmd.Flags().BoolVar(&askFast, "fast", false, "Use the configured fast provider/model instead of the default")
 	askCmd.Flags().StringVar(&askInlineMaxBytes, "inline-max-bytes", "", "Embed stdin/-f text up to this size inline instead of staging it for tools (e.g. 512K, 2M; overrides ask.stdin_inline_max_bytes)")
 
 	askCmd.Flags().StringVar(&askUser, "user", "", "Attribute new user turns to this name (display-only; not sent to the model)")
+	askCmd.Flags().StringVar(&askSessionOrigin, "session-origin", "", "Origin label recorded on new sessions (default tui)")
 
 	// Session resume flag - NoOptDefVal allows --resume without a value
 	askCmd.Flags().StringVarP(&askResume, "resume", "r", "", "Continue a session (empty for most recent, or session ID)")
@@ -147,6 +149,7 @@ func runAsk(cmd *cobra.Command, args []string) error {
 func captureAskInvocation(cmd *cobra.Command) (ask.Options, ask.Dependencies) {
 	opts := ask.Options{
 		User:            askUser,
+		SessionOrigin:   askSessionOrigin,
 		Debug:           askDebug,
 		Search:          askSearch,
 		NoSearch:        askNoSearch,

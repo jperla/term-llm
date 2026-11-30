@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/term-llm/term-llm/internal/app/serve/liveclient"
 	"github.com/term-llm/term-llm/internal/config"
 	"github.com/term-llm/term-llm/internal/live"
 )
@@ -135,10 +137,30 @@ func requestedDelegations(record *liveSession) []liveSessionEvent {
 	return requested
 }
 
+func waitForClientLiveCondition(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for spin := 0; time.Now().Before(deadline); spin++ {
+		if condition() {
+			return
+		}
+		if spin < 8 {
+			runtime.Gosched()
+			continue
+		}
+		delay := 250 * time.Microsecond
+		if spin > 32 {
+			delay = time.Millisecond
+		}
+		time.Sleep(delay)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
 func waitForRequestedDelegations(t *testing.T, record *liveSession, count int) []liveSessionEvent {
 	t.Helper()
 	var requested []liveSessionEvent
-	waitForLiveCondition(t, fmt.Sprintf("%d live.delegation_requested events", count), func() bool {
+	waitForClientLiveCondition(t, fmt.Sprintf("%d live.delegation_requested events", count), func() bool {
 		requested = requestedDelegations(record)
 		return len(requested) >= count
 	})
@@ -148,7 +170,7 @@ func waitForRequestedDelegations(t *testing.T, record *liveSession, count int) [
 func waitForDelegationState(t *testing.T, record *liveSession, delegationID, state string) liveSessionEvent {
 	t.Helper()
 	var match liveSessionEvent
-	waitForLiveCondition(t, "live.delegation "+state, func() bool {
+	waitForClientLiveCondition(t, "live.delegation "+state, func() bool {
 		for _, event := range liveEventSnapshot(record) {
 			if event.Type == liveEventDelegation && event.Data["delegation_id"] == delegationID && event.Data["state"] == state {
 				match = event
@@ -286,7 +308,7 @@ func TestLiveClientDelegationPublishesRequestAndSpeaksTheDeviceAnswer(t *testing
 	}
 
 	waitForDelegationState(t, record, "item_1", string(live.DelegationDone))
-	waitForLiveCondition(t, "the spoken answer", func() bool {
+	waitForClientLiveCondition(t, "the spoken answer", func() bool {
 		harness.session.mu.Lock()
 		defer harness.session.mu.Unlock()
 		for _, chunk := range harness.session.delegated {
@@ -296,7 +318,7 @@ func TestLiveClientDelegationPublishesRequestAndSpeaksTheDeviceAnswer(t *testing
 		}
 		return false
 	})
-	waitForLiveCondition(t, "the pending entry to be retired", func() bool {
+	waitForClientLiveCondition(t, "the pending entry to be retired", func() bool {
 		return !pendingClientDelegation(record, "item_1")
 	})
 }
@@ -360,7 +382,7 @@ func TestLiveClientDelegationResendsWhilePending(t *testing.T) {
 		}
 	}
 
-	if outcome := record.completeClientDelegation("item_resend", "", liveClientDelegationResult{Output: "done"}); outcome != liveDelegationResultAccepted {
+	if outcome := record.completeClientDelegation("item_resend", "", liveclient.DelegationResult{Output: "done"}); outcome != liveDelegationResultAccepted {
 		t.Fatalf("result outcome = %v", outcome)
 	}
 	if err := <-done; err != nil {
@@ -388,7 +410,7 @@ func TestLiveClientDelegationFailurePathsRetireThePendingEntry(t *testing.T) {
 			t.Fatal("the pending entry survived a timeout")
 		}
 		// A device answering after the host gave up must not be absorbed silently.
-		if outcome := record.completeClientDelegation("item_timeout", "", liveClientDelegationResult{Output: "late"}); outcome != liveDelegationResultConflict {
+		if outcome := record.completeClientDelegation("item_timeout", "", liveclient.DelegationResult{Output: "late"}); outcome != liveDelegationResultConflict {
 			t.Fatalf("late result outcome = %v, want a conflict", outcome)
 		}
 	})
@@ -424,7 +446,7 @@ func TestLiveClientDelegationFailurePathsRetireThePendingEntry(t *testing.T) {
 		if pendingClientDelegation(record, "item_ended") {
 			t.Fatal("the pending entry survived shutdown")
 		}
-		if outcome := record.completeClientDelegation("item_ended", "", liveClientDelegationResult{Output: "late"}); outcome != liveDelegationResultConflict {
+		if outcome := record.completeClientDelegation("item_ended", "", liveclient.DelegationResult{Output: "late"}); outcome != liveDelegationResultConflict {
 			t.Fatalf("post-shutdown result outcome = %v, want a conflict", outcome)
 		}
 	})
@@ -444,7 +466,7 @@ func TestLiveClientDelegationStaysBoundToTheSessionItStartedIn(t *testing.T) {
 	}
 	// The in-flight request keeps the session it was published with, so a client
 	// that answers it with that id is accepted rather than refused as inconsistent.
-	if outcome := record.completeClientDelegation("item_bound", "switch-source", liveClientDelegationResult{Output: "ok"}); outcome != liveDelegationResultAccepted {
+	if outcome := record.completeClientDelegation("item_bound", "switch-source", liveclient.DelegationResult{Output: "ok"}); outcome != liveDelegationResultAccepted {
 		t.Fatalf("in-flight result outcome = %v", outcome)
 	}
 	if err := <-done; err != nil {
@@ -456,7 +478,7 @@ func TestLiveClientDelegationStaysBoundToTheSessionItStartedIn(t *testing.T) {
 	if got := requested[1].Data["session_id"]; got != "switch-target" {
 		t.Fatalf("the next request used session %v, want the new binding", got)
 	}
-	if outcome := record.completeClientDelegation("item_after", "", liveClientDelegationResult{Output: "ok"}); outcome != liveDelegationResultAccepted {
+	if outcome := record.completeClientDelegation("item_after", "", liveclient.DelegationResult{Output: "ok"}); outcome != liveDelegationResultAccepted {
 		t.Fatalf("second result outcome = %v", outcome)
 	}
 	if err := <-next; err != nil {
@@ -623,7 +645,7 @@ func TestLiveClientDelegationIsAbandonedWhenTheProviderEndsTheCall(t *testing.T)
 	waitForRequestedDelegations(t, record, 1)
 
 	harness.session.events <- live.Event{Kind: live.EventEnded}
-	waitForLiveCondition(t, "the waiter to be released", func() bool {
+	waitForClientLiveCondition(t, "the waiter to be released", func() bool {
 		return !pendingClientDelegation(record, "item_hangup")
 	})
 	// The call is ended but still registered, so this is the ended-call conflict
@@ -649,7 +671,7 @@ func TestLiveClientDelegationFailureIsSpokenAndPublished(t *testing.T) {
 	if text, _ := failed.Data["text"].(string); !strings.Contains(text, "Apple Music is not authorized.") {
 		t.Fatalf("failed event text = %q", text)
 	}
-	waitForLiveCondition(t, "the spoken failure", func() bool {
+	waitForClientLiveCondition(t, "the spoken failure", func() bool {
 		harness.session.mu.Lock()
 		defer harness.session.mu.Unlock()
 		for _, chunk := range harness.session.delegated {
@@ -669,16 +691,41 @@ func TestLiveClientDelegationFailureIsSpokenAndPublished(t *testing.T) {
 // same busy notice as in server mode and nothing is published to the device until
 // the session is free, rather than the device discovering a 409 for itself.
 func TestLiveClientDelegationWaitsForABusySessionThroughTheController(t *testing.T) {
-	harness := newClientDelegationHarness(t)
-	liveID, record := harness.startClient(t, "busy-controller-session", "Can control Apple Music.")
-	runs := harness.srv.ensureResponseRuns()
+	srv, record := newClientDelegationUnit(t, "busy-controller-session")
+	liveID := record.id
+	session := &stubLiveSession{events: make(chan live.Event, 16), closed: make(chan struct{})}
+	controllerCtx, controllerCancel := context.WithCancel(context.Background())
+	controller := live.NewController(live.ControllerOptions{
+		Session: session,
+		Delegator: &serveLiveClientDelegator{
+			server: srv, live: record,
+			resendInterval: liveClientDelegationResendInterval,
+			timeout:        liveClientDelegationTimeout,
+		},
+		Observer:      record.observe,
+		FlushInterval: 5 * time.Millisecond,
+		BusyRetry:     5 * time.Millisecond,
+		BusyRetries:   500,
+	})
+	record.mu.Lock()
+	record.providerSession = session
+	record.controller, record.cancel = controller, controllerCancel
+	record.mu.Unlock()
+	controller.Start(controllerCtx)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.closeLiveSessions(ctx)
+	})
+
+	runs := srv.ensureResponseRuns()
 	runs.setActiveRun("busy-controller-session", "run_busy")
 
-	harness.session.events <- live.Event{Kind: live.EventDelegationCreated, DelegationID: "item_wait", Text: "play jazz"}
-	waitForLiveCondition(t, "the busy notice", func() bool {
-		harness.session.mu.Lock()
-		defer harness.session.mu.Unlock()
-		for _, chunk := range harness.session.delegated {
+	session.events <- live.Event{Kind: live.EventDelegationCreated, DelegationID: "item_wait", Text: "play jazz"}
+	waitForClientLiveCondition(t, "the busy notice", func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		for _, chunk := range session.delegated {
 			if chunk.Channel == live.ChannelQuiet && strings.Contains(chunk.Text, "Still finishing") {
 				return true
 			}
@@ -691,7 +738,7 @@ func TestLiveClientDelegationWaitsForABusySessionThroughTheController(t *testing
 
 	runs.clearActiveRun("busy-controller-session", "run_busy")
 	waitForRequestedDelegations(t, record, 1)
-	if status, _ := harness.postResult(t, liveID, "item_wait", `{"output":"Playing jazz."}`); status != http.StatusOK {
+	if status, _ := postLiveDelegationResult(t, srv, liveID, "item_wait", `{"output":"Playing jazz."}`); status != http.StatusOK {
 		t.Fatalf("result after the retry status = %d", status)
 	}
 	waitForDelegationState(t, record, "item_wait", string(live.DelegationDone))

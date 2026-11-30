@@ -36,11 +36,12 @@ One line per root-module package, generated from package doc comments by `make d
 - `internal/app/proxy/grantscope` — fingerprints the upstream scope of proxy client approvals.
 - `internal/app/proxy/ledger` — commits proxy request and money-history row pairs together.
 - `internal/app/proxy/legacyconfig` — migrates stored credential-proxy configuration between schema versions.
-- `internal/app/proxy/moneytimeline` — builds chart responses and calendar buckets for proxy usage.
+- `internal/app/proxy/moneytimeline` — builds local-calendar proxy charts from frozen money evidence and UTC rollups.
 - `internal/app/proxy/nativeusage` — represents upstream subscription quotas as independent, provider-defined windows.
 - `internal/app/proxy/nativeusage/poll` — maintains a bounded, in-memory cache of native subscription usage.
 - `internal/app/proxy/pricing` — calculates frozen money snapshots from usage and rate cards.
 - `internal/app/proxy/requesthistory` — builds indexed query predicates for proxy request history.
+- `internal/app/proxy/requestmeta` — passively observes bounded, allowlisted HTTP inference settings.
 - `internal/app/proxy/usagetap` — observes bounded provider response events without I/O or retaining response bodies.
 - `internal/app/proxyconnect` — provides local-only undo of legacy Claude Code settings enrollment, preserving unrelated edits and native credentials.
 - `internal/app/proxyrun` — launches a native client with a process-local credential-proxy binding.
@@ -52,26 +53,39 @@ One line per root-module package, generated from package doc comments by `make d
 - `internal/app/runtime/mcpstart` — initializes configured MCP servers with user feedback.
 - `internal/app/runtime/oncomplete` — runs configured completion hooks.
 - `internal/app/runtime/progressive` — runs the progress-tool loop with work and finalization budgets for ask and serve.
-- `internal/app/serve` — hosts `term-llm serve`: HTTP and Hub routes, the shared runner, children and live runtime.
+- `internal/app/serve` — hosts `term-llm serve`: node HTTP routes, the shared runner, children and live runtime.
 - `internal/app/serve/agentcatalog` — lists discoverable agents for the Web UI's /agents catalog.
 - `internal/app/serve/approvalprompt` — builds the shared file, shell and cell approval presentation.
 - `internal/app/serve/authorship` — handles display-only proxy identity and author directory caching.
-- `internal/app/serve/hub` — holds the Hub server implementation behind explicit options.
+- `internal/app/serve/branchnotes` — owns conversation branch endpoints, web path-note jobs and branch context preparation helpers.
+- `internal/app/serve/browserauth` — owns shared browser passkey authentication and native-client handoff for Web and Hub hosts.
+- `internal/app/serve/commitops` — owns web Git commit workflows, operations and publish endpoints.
+- `internal/app/serve/filechanges` — serves session file-change history and Git diff endpoints.
+- `internal/app/serve/hub` — provides shared Hub configuration, authentication, protocol and dashboard helpers.
+- `internal/app/serve/hubhost` — hosts the Hub HTTP control plane, proxy, and reverse-node transport.
 - `internal/app/serve/hubnode` — registers a reverse Web node with its Hub and diagnoses node-to-Hub connectivity failures.
-- `internal/app/serve/jobs` — holds the serve job scheduler's persistence schema, migrations and cron math.
+- `internal/app/serve/jobs` — owns the serve jobs-v2 scheduler, runners, HTTP API, and completion notification policy.
+- `internal/app/serve/liveclient` — implements device-owned voice delegation and validates client tool declarations and results without depending on response-run internals.
+- `internal/app/serve/livecontrol` — routes realtime voice requests through ephemeral control turns and a fail-open intent classifier without depending on serve runtimes.
 - `internal/app/serve/liveprogress` — renders delegated-run events as templated voice progress notes.
-- `internal/app/serve/mcpweb` — provides owner and delegated MCP connection management for the web composer.
+- `internal/app/serve/mcpweb` — provides MCP connection management, OAuth HTTP handling, and standalone tool hosting.
+- `internal/app/serve/mentionsearch` — serves composer file and model mention search with bounded caches.
 - `internal/app/serve/modelswap` — holds the provider-independent rules for how a mid-conversation model switch attempt ends.
+- `internal/app/serve/notification` — owns notification HTTP attribution, presence, and cancellation.
 - `internal/app/serve/protocol` — encodes and parses the OSC 7770 markers that frame serve shell commands and output.
 - `internal/app/serve/servepath` — resolves filesystem paths for served media without HTTP state.
 - `internal/app/serve/server` — owns serve HTTP/platform behavior extracted from the command layer.
 - `internal/app/serve/sessionactivity` — builds bounded conversation-scoped agent and job-run read models.
 - `internal/app/serve/sessionsearch` — handles session-search HTTP validation, querying and projection.
+- `internal/app/serve/sharing` — owns point-in-time session sharing HTTP endpoints and publisher caching.
 - `internal/app/serve/shell` — manages per-session PTY shell generations for `term-llm serve`.
+- `internal/app/serve/uiasset` — serves embedded UI assets using a shared process-wide ETag and gzip cache.
 - `internal/app/serve/webagents` — resolves the Web UI's agent picker defaults and approval capabilities without constructing providers, runtimes, or MCP servers.
+- `internal/app/serve/widgetweb` — serves widget proxy and administrative HTTP endpoints.
 - `internal/app/serve/wire` — owns the shared HTTP JSON, SSE, compression, and steering projection helpers.
 - `internal/app/service` — implements `term-llm service` install and management of the per-user web and hub services.
 - `internal/app/sessions` — implements the `term-llm sessions` command family.
+- `internal/app/setup` — implements the versioned local provider onboarding interface.
 - `internal/app/transcribe` — implements the transcribe command's application logic.
 - `internal/app/upgrade` — implements `term-llm upgrade`, installing a release through internal/update.
 - `internal/app/uploads` — validates and reads first-party web attachments and resizes images for models.
@@ -201,7 +215,10 @@ One line per root-module package, generated from package doc comments by `make d
 - `internal/serve/http` — provides serve base-path normalization and streaming HTTP writes.
 - `internal/serveui` — embeds and serves the built web UI assets, manifests and index shell.
 - `internal/session` — owns durable sessions, messages, steering persistence and SQLite storage.
+- `internal/session/activetimedb` — owns SQLite operations for response leases and active time.
 - `internal/session/authordb` — owns the additive display-attribution schema and batched directory queries.
+- `internal/session/branchtree` — defines and orders the persisted conversation fork tree.
+- `internal/session/cacherouting` — owns the sessions.cache_routing_id schema and SQL: the provider prompt-cache routing ID that forks inherit and compaction replaces.
 - `internal/session/notificationdb` — implements durable logical-turn ownership and fenced notification delivery on the session SQLite transaction.
 - `internal/session/searchindex` — owns the frozen visible-message predicate and covering index for session search.
 - `internal/session/searchrank` — ranks sessions by title and conversation matches.

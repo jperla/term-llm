@@ -23,6 +23,7 @@ import (
 	runpkg "github.com/term-llm/term-llm/internal/run"
 	"github.com/term-llm/term-llm/internal/runtimeoutput"
 	"github.com/term-llm/term-llm/internal/session"
+	transcriptstore "github.com/term-llm/term-llm/internal/session/transcript"
 	"github.com/term-llm/term-llm/internal/tools"
 )
 
@@ -282,10 +283,7 @@ func (r *cmdRunner) prepare(ctx context.Context, req runpkg.Request, sink runpkg
 		}
 	}
 	settings.SessionID = req.SessionID
-	if suffix := strings.TrimSpace(req.SystemSuffix); suffix != "" {
-		settings.SystemPrompt = strings.TrimSpace(settings.SystemPrompt) + "\n\n" + suffix
-	}
-	baseSystemPrompt := appendChildSkillSystemContext(settings.SystemPrompt, req.ChildSkill)
+	baseSystemPrompt := applyRunnerChildPolicy(&settings, req)
 	skillsSetup := SetupSkillsInDir(&cfg.Skills, "", agentSkills, r.errWriter(), settings.BaseDir)
 	settings.SystemPrompt = baseSystemPrompt
 	if req.Engine != nil {
@@ -377,7 +375,7 @@ func (r *cmdRunner) prepare(ctx context.Context, req runpkg.Request, sink runpkg
 			})
 			toolMgr.Registry.SetPlanStore(store)
 		}
-		if agent != nil && agent.OutputTool.IsConfigured() && req.Platform != runpkg.PlatformChat {
+		if runnerHasAgentOutputTool(agent, req.Platform, settings.ExcludeTools) {
 			appruntime.RegisterAgentOutputTool(agent.OutputTool, toolMgr, engine)
 		}
 	}
@@ -526,6 +524,7 @@ func (r *cmdRunner) prepare(ctx context.Context, req runpkg.Request, sink runpkg
 	llmReq := core.Request{
 		Model:                    modelName,
 		SessionID:                req.SessionID,
+		CacheRoutingID:           runnerCacheRoutingID(sess, req.CacheRoutingID),
 		WorkingDir:               settings.BaseDir,
 		Tools:                    toolSpecs,
 		ToolChoice:               toolChoice,
@@ -800,11 +799,13 @@ func (r *cmdRunner) runProgressive(ctx context.Context, runtime *serveRuntime, e
 		persistStore = nil
 	}
 	if persistStore != nil && sess != nil {
+		rows := make([]*session.Message, 0, len(messages))
 		for _, msg := range messages {
-			_ = persistStore.AddMessage(ctx, sess.ID, session.NewMessage(sess.ID, msg, -1))
-			if msg.Role == core.RoleUser {
-				_ = persistStore.IncrementUserTurns(ctx, sess.ID)
-			}
+			rows = append(rows, session.NewMessage(sess.ID, msg, -1))
+		}
+		if err := transcriptstore.AppendTurnInput(ctx, persistStore, sess.ID, rows...); err != nil {
+			runtime.persistStatus(ctx, sess.ID, session.StatusError)
+			return runpkg.Result{}, fmt.Errorf("%w: %w", errServeSessionPersistence, err)
 		}
 		persistResponseCompleted = func(cbCtx context.Context, turnIndex int, assistantMsg core.Message, metrics core.TurnMetrics) error {
 			sessionMsg := session.NewMessage(sess.ID, assistantMsg, -1)

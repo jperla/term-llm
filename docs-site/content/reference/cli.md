@@ -128,12 +128,13 @@ Ask a question and stream the answer
 | `--read-dir` | stringArray | Directories for read_file/grep/glob/view_image tools (repeatable) |
 | `--resume, -r` | string | Continue a session (empty for most recent, or session ID) |
 | `--search, -s` | bool | Enable web search for current information |
+| `--session-origin` | string | Origin label recorded on new sessions (default tui) |
 | `--shell-allow` | stringArray | Shell command patterns to allow (repeatable, glob syntax) |
 | `--skills` | string | Skills: names to preload, 'name,+' to preload with discovery, 'all'/'*' for discovery, or 'none' to disable |
 | `--stop-when` | string | Progressive stop condition: done or timeout (defaults to done in progressive mode) |
 | `--system-message, -m` | string | System message/instructions for the LLM (overrides config) |
 | `--text, -t` | bool | Output plain text instead of rendered markdown |
-| `--timeout` | duration | Set a hard deadline for the run (used by progressive execution for finalization budget) |
+| `--timeout` | duration | Set a hard deadline for the run; outside --progressive, reaching it is an error (progressive uses it as the finalization budget) |
 | `--tools` | string | Enable local tools (comma-separated, or 'all'): spawn_script (includes wait_script,cancel_script),read_file,write_file,edit_file,shell,grep,glob,view_image,show_media,image_generate,ask_user,spawn_agent (includes wait_agent,continue_agent,cancel_agent,list_agents),queue_agent,wait_for_jobs |
 | `--user` | string | Attribute new user turns to this name (display-only; not sent to the model) |
 | `--write-dir` | stringArray | Directories for write_file/edit_file tools (repeatable) |
@@ -185,6 +186,10 @@ Sign in to OAuth providers (ChatGPT, Grok, GitHub Copilot)
 ### `term-llm auth login`
 
 Sign in to an OAuth provider
+
+| Flag | Type | Description |
+|---|---|---|
+| `--json` | bool | Emit JSON sign-in events for ChatGPT or Grok without opening a browser |
 
 ### `term-llm auth logout`
 
@@ -1072,7 +1077,7 @@ List available models from a provider
 | Flag | Type | Description |
 |---|---|---|
 | `--json` | bool | Output as JSON |
-| `--provider, -p` | string | Provider to list models from (agy-bin, anthropic, chatgpt, claude-bin, copilot, cursor-bin, grok, grok-bin, nearai, obscurify, ollama, openai, openai_compatible, opencode-go, openrouter, sambanova, trustedrouter, venice, vllm, xai, zen) |
+| `--provider, -p` | string | Provider to list models from (agy-bin, anthropic, chatgpt, claude-bin, copilot, cursor-bin, grok, grok-bin, nearai, obscurify, ollama, openai, openai_compatible, opencode-go, openrouter, sambanova, trustedrouter, venice, vibe-bin, vllm, xai, zen) |
 | `--refresh` | bool | Force a fresh ChatGPT model catalog fetch (report fetch errors) |
 | `--type` | string | Venice media catalog: image, inpaint, video (uses image.venice credentials/root) |
 
@@ -1404,6 +1409,7 @@ Install or reconcile a service (defaults to web)
 | `--no-start` | bool | Write managed files without enabling or starting the service |
 | `--print-setup-code` | bool | Explicitly print the temporary enrollment code even to redirected output |
 | `--refresh-env` | bool | Replace the saved PATH/SHELL/LANG/XDG environment with this shell's on reinstall |
+| `--register-only` | bool | On macOS, register a fresh service with login autostart off, without starting or replacing a service |
 | `--secret` | stringArray | Securely prompt for a named credential (repeatable; never a value on argv) |
 | `--secrets-file` | string | Import literal KEY=value credentials from a private file |
 | `--working-directory` | string | Working directory (default: home; preserved on reinstall) |
@@ -1582,6 +1588,26 @@ Add tags to a session
 ### `term-llm sessions untag`
 
 Remove tags from a session
+
+### `term-llm setup`
+
+Inspect and configure local providers
+
+### `term-llm setup apply`
+
+Apply local provider selections from JSON on stdin
+
+| Flag | Type | Description |
+|---|---|---|
+| `--json` | bool | Use the versioned JSON interface |
+
+### `term-llm setup inspect`
+
+Inspect configuration and local provider credentials
+
+| Flag | Type | Description |
+|---|---|---|
+| `--json` | bool | Use the versioned JSON interface |
 
 ### `term-llm skills`
 

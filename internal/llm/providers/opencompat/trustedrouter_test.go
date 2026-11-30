@@ -63,7 +63,12 @@ func TestTrustedRouterListModelsParsesAndFiltersLiveCatalog(t *testing.T) {
 			ID:            "trustedrouter/auto",
 			Name:          "TrustedRouter Auto",
 			ContextLength: 1048576,
-			Pricing:       &oaiModelPricing{Prompt: 0.000000026375, Completion: 0.00000007385},
+			Pricing: &trustedRouterModelPricing{
+				Prompt:        0.000000026375,
+				Completion:    0.00000007385,
+				PromptMax:     0.000003165,
+				CompletionMax: 0.000015825,
+			},
 			TrustedRouter: &trustedRouterModelMetadata{
 				Provider:     "trustedrouter",
 				SupportsChat: boolPtr(true),
@@ -74,42 +79,62 @@ func TestTrustedRouterListModelsParsesAndFiltersLiveCatalog(t *testing.T) {
 			ID:            "trustedrouter/zdr",
 			Name:          "TrustedRouter ZDR",
 			ContextLength: 1048576,
-			Pricing:       &oaiModelPricing{Prompt: 0.00000003165, Completion: 0.0000001266},
+			Pricing: &trustedRouterModelPricing{
+				Prompt:        0.00000003165,
+				Completion:    0.0000001266,
+				PromptMax:     0.000005275,
+				CompletionMax: 0.000026375,
+			},
 			TrustedRouter: &trustedRouterModelMetadata{Provider: "trustedrouter", SupportsChat: boolPtr(true), Aliases: []string{"nyte/zdr"}},
 		},
 		{
 			ID:            "trustedrouter/e2e",
 			Name:          "TrustedRouter E2E",
 			ContextLength: 1048576,
-			Pricing:       &oaiModelPricing{Prompt: 0.00000001055, Completion: 0.00000007385},
+			Pricing: &trustedRouterModelPricing{
+				Prompt:        0.00000001055,
+				Completion:    0.00000007385,
+				PromptMax:     0.000001477,
+				CompletionMax: 0.000007385,
+			},
 			TrustedRouter: &trustedRouterModelMetadata{Provider: "trustedrouter", SupportsChat: boolPtr(true), Aliases: []string{"nyte/e2e"}},
 		},
 		{
 			ID:            "trustedrouter/fast",
 			Name:          "TrustedRouter Fast",
 			ContextLength: 131072,
-			Pricing:       &oaiModelPricing{Prompt: 0.00000036925, Completion: 0.00000079125},
+			Pricing:       &trustedRouterModelPricing{Prompt: 0.00000036925, Completion: 0.00000079125},
 			TrustedRouter: &trustedRouterModelMetadata{Provider: "trustedrouter", SupportsChat: boolPtr(true), Aliases: []string{"nyte/fast"}},
 		},
 		{
 			ID:            "trustedrouter/cheap",
 			Name:          "TrustedRouter Cheap",
 			ContextLength: 1048576,
-			Pricing:       &oaiModelPricing{Prompt: 0.00000001, Completion: 0.00000001},
+			Pricing: &trustedRouterModelPricing{
+				Prompt:        0.00000001,
+				Completion:    0.00000001,
+				PromptMax:     0.00000020045,
+				CompletionMax: 0.0000015825,
+			},
 			TrustedRouter: &trustedRouterModelMetadata{Provider: "trustedrouter", SupportsChat: boolPtr(true), Aliases: []string{"nyte/cheap"}},
 		},
 		{
 			ID:            "trustedrouter/free",
 			Name:          "TrustedRouter Free",
 			ContextLength: 128000,
-			Pricing:       &oaiModelPricing{Prompt: 0, Completion: 0},
+			Pricing:       &trustedRouterModelPricing{Prompt: 0, Completion: 0},
 			TrustedRouter: &trustedRouterModelMetadata{Provider: "trustedrouter", SupportsChat: boolPtr(true), Aliases: []string{"nyte/free"}},
 		},
 		{
 			ID:            "nyte/e2e",
 			Name:          "Nyte E2E Preset",
 			ContextLength: 1048576,
-			Pricing:       &oaiModelPricing{Prompt: 0.00000001055, Completion: 0.00000007385},
+			Pricing: &trustedRouterModelPricing{
+				Prompt:        0.00000001055,
+				Completion:    0.00000007385,
+				PromptMax:     0.000001477,
+				CompletionMax: 0.000007385,
+			},
 			TrustedRouter: &trustedRouterModelMetadata{Provider: "trustedrouter", SupportsChat: boolPtr(true)},
 		},
 		{
@@ -117,7 +142,7 @@ func TestTrustedRouterListModelsParsesAndFiltersLiveCatalog(t *testing.T) {
 			Name:          "Anthropic: Claude Sonnet 4.6",
 			ContextLength: 1000000,
 			TopProvider:   &trustedRouterTopProvider{MaxCompletionTokens: 128000},
-			Pricing:       &oaiModelPricing{Prompt: 0.000003, Completion: 0.000015},
+			Pricing:       &trustedRouterModelPricing{Prompt: 0.000003, Completion: 0.000015},
 			TrustedRouter: &trustedRouterModelMetadata{
 				Provider:     "anthropic",
 				SupportsChat: boolPtr(true),
@@ -196,7 +221,7 @@ func TestTrustedRouterListModelsParsesAndFiltersLiveCatalog(t *testing.T) {
 			ID:            fmt.Sprintf("provider-%02d/model-%03d", i%25, i),
 			Name:          fmt.Sprintf("Model %03d", i),
 			ContextLength: 131072,
-			Pricing:       &oaiModelPricing{Prompt: 0.0000005, Completion: 0.0000015},
+			Pricing:       &trustedRouterModelPricing{Prompt: 0.0000005, Completion: 0.0000015},
 			TrustedRouter: &trustedRouterModelMetadata{Provider: fmt.Sprintf("provider-%02d", i%25), SupportsChat: boolPtr(true)},
 		})
 	}
@@ -276,13 +301,18 @@ func TestTrustedRouterListModelsParsesAndFiltersLiveCatalog(t *testing.T) {
 	if auto.InputLimit != 1048576 || auto.OwnedBy != "trustedrouter" {
 		t.Fatalf("trustedrouter/auto = %+v, want 1048576 input limit and ownedBy trustedrouter", auto)
 	}
-	if auto.InputPrice != 0.026375 || auto.OutputPrice != 0.07385 {
-		t.Fatalf("trustedrouter/auto prices = %v/%v, want 0.026375/0.07385", auto.InputPrice, auto.OutputPrice)
+	if auto.InputPrice != -1 || auto.OutputPrice != -1 {
+		t.Fatalf("trustedrouter/auto variable-range prices = %v/%v, want -1/-1", auto.InputPrice, auto.OutputPrice)
 	}
 
 	zdr := byID["trustedrouter/zdr"]
-	if zdr.InputPrice != 0.03165 || zdr.OutputPrice != 0.1266 {
-		t.Fatalf("trustedrouter/zdr prices = %v/%v, want 0.03165/0.1266", zdr.InputPrice, zdr.OutputPrice)
+	if zdr.InputPrice != -1 || zdr.OutputPrice != -1 {
+		t.Fatalf("trustedrouter/zdr variable-range prices = %v/%v, want -1/-1", zdr.InputPrice, zdr.OutputPrice)
+	}
+
+	fast := byID["trustedrouter/fast"]
+	if fast.InputPrice != 0.36925 || fast.OutputPrice != 0.79125 {
+		t.Fatalf("trustedrouter/fast fixed prices = %v/%v, want 0.36925/0.79125", fast.InputPrice, fast.OutputPrice)
 	}
 
 	free := byID["trustedrouter/free"]

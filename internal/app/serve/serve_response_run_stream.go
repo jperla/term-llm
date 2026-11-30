@@ -281,7 +281,7 @@ func (s *serveServer) handleResponseByID(w http.ResponseWriter, r *http.Request)
 	}
 	run, ok := mgr.get(runID)
 	if !ok {
-		if len(parts) == 2 && parts[1] == "cancel" && r.Method == http.MethodPost && s.cancelNotificationTurn(w, r, runID) {
+		if len(parts) == 2 && parts[1] == "cancel" && r.Method == http.MethodPost && s.notifications.CancelTurn(s, w, r, runID) {
 			return
 		}
 		writeOpenAIError(w, http.StatusNotFound, "invalid_request_error", "response not found")
@@ -314,7 +314,7 @@ func (s *serveServer) handleResponseByID(w http.ResponseWriter, r *http.Request)
 			writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 			return
 		}
-		after, err := parseNonNegativeIntQuery(r, "after", 0)
+		after, err := wire.NonNegativeIntQuery(r, "after", 0)
 		if err != nil {
 			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
@@ -341,7 +341,7 @@ func (s *serveServer) handleResponseByID(w http.ResponseWriter, r *http.Request)
 			}
 		}
 
-		if !s.retireNotificationTurn(r.Context(), runID) {
+		if !s.notifications.RetireTurn(s, r.Context(), runID) {
 			writeOpenAIError(w, 500, "server_error", "failed to cancel notification turn")
 			return
 		}
@@ -716,6 +716,7 @@ func (s *serveServer) startResponseRun(runtime *serveRuntime, stateful bool, rep
 		run = restoreWebRun(options.resume, cancel)
 		created = run.created
 	}
+	run.activeNow = s.responseActiveNow
 	closeTask := func() {}
 	if options.rush == nil && options.modelSwap == nil {
 		runCtx, closeTask = restart.Default.NewTask(runCtx)
@@ -747,7 +748,7 @@ func (s *serveServer) startResponseRun(runtime *serveRuntime, stateful bool, rep
 			break
 		}
 	}
-	runCtx = withResponseRunContext(runCtx, run)
+	runCtx = withResponseRunContext(withRunApprovalTiming(runCtx, options.parentContext, run), run)
 	if options.resume == nil {
 		s.configureResponseRunRevision(run, sessionID)
 	} else {
@@ -775,7 +776,7 @@ func (s *serveServer) startResponseRun(runtime *serveRuntime, stateful bool, rep
 		}
 		return createdRun, nil
 	}
-	if s.commitActiveForSession(context.Background(), sessionID) {
+	if s.commitFeature().ActiveForSession(context.Background(), sessionID) {
 		cancel()
 		mgr.delete(respID)
 		if options.onDone != nil {
@@ -795,14 +796,18 @@ func (s *serveServer) startResponseRun(runtime *serveRuntime, stateful bool, rep
 	}
 
 	if lifecycle, ok := session.AsServeResponseLifecycleStore(s.store); ok && sessionID != "" && s.shutdownCh != nil {
+		timing, timed := session.AsResponseRunTimingStore(s.store)
 		ownerID := s.responseOwnerID()
 		admitCtx, admitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		var lease session.ResponseRunLease
 		var admitErr error
 		if options.resume != nil {
-			lease, admitErr = lifecycle.RenewResponseRunLease(admitCtx, respID, ownerID, run.fencingToken)
+			lease, admitErr = renewResponseRunLease(admitCtx, lifecycle, timing, respID, ownerID, run.fencingToken, options.resume.Active.checkpoint())
 		} else {
+			activeStart := run.activeTimeNow()
 			lease, admitErr = lifecycle.AdmitResponseRun(admitCtx, session.ResponseRunAdmission{
+				Timed:           timed,
+				StartsTurn:      options.startsActiveTurn,
 				Turn:            options.notificationTurn,
 				LinkedToolClaim: options.linkedToolClaim,
 				AgentEvents:     options.agentEvents,
@@ -812,7 +817,7 @@ func (s *serveServer) startResponseRun(runtime *serveRuntime, stateful bool, rep
 				RunEpoch:        run.runEpoch,
 				OwnerInstanceID: ownerID,
 				StartedRev:      run.startedRev,
-				StartedAt:       time.Unix(created, 0).UTC(),
+				StartedAt:       activeStart,
 				LeaseDuration:   30 * time.Second,
 			})
 		}
@@ -826,6 +831,9 @@ func (s *serveServer) startResponseRun(runtime *serveRuntime, stateful bool, rep
 			return nil, admitResponseRunError(admitErr)
 		}
 		s.attentionDiagnostics.LifecycleAdmissions.Add(1)
+		if timed {
+			run.startAdmittedActive(lease, options.resume != nil)
+		}
 		s.configureResponseRunLifecycle(run, lifecycle, ownerID, lease)
 	}
 

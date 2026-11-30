@@ -8,7 +8,7 @@ export type AgentCatalogEntry = { "name": string; "description"?: string; "sourc
 
 export type AgentCatalogResponse = { "agents": (AgentCatalogEntry)[] | null; };
 
-export type ChildRunProjection = SessionActivityMetrics & { "model"?: string; "session_id": string; "parent_session_id": string; "parent_spawn_item_id"?: number; "parent_spawn_call_id"?: string; "title": string; "kind"?: string; "agent"?: string; "task_summary"?: string; "state": SessionSessionStatus; "attention": boolean; "response_id"?: string; "run_epoch"?: number; "live"?: boolean; "steerable"?: boolean; "child_run_id"?: string; "pending_asks"?: number; "revision": number; "started_at"?: number; "ended_at"?: number; "approximate_times"?: boolean; "cost_usd"?: number; "cost_partial"?: boolean; };
+export type ChildRunProjection = SessionActivityMetrics & { "active"?: SessionActivityActiveTime; "model"?: string; "session_id": string; "parent_session_id": string; "parent_spawn_item_id"?: number; "parent_spawn_call_id"?: string; "title": string; "kind"?: string; "agent"?: string; "task_summary"?: string; "state": SessionSessionStatus; "attention": boolean; "response_id"?: string; "run_epoch"?: number; "live"?: boolean; "steerable"?: boolean; "child_run_id"?: string; "pending_asks"?: number; "revision": number; "started_at"?: number; "ended_at"?: number; "approximate_times"?: boolean; "cost_usd"?: number; "cost_partial"?: boolean; };
 
 export type CreateWebSessionRequest = { "provider"?: string; "model"?: string; "reasoning_effort"?: string; "reasoning_mode"?: string; "agent"?: string; "project_id"?: string; "worktree_dir"?: string; "no_project"?: boolean; "use_default_workspace"?: boolean; };
 
@@ -58,9 +58,13 @@ export type ServeShellInputRequest = { "shell_id": string; "data": string; };
 
 export type ServeSkillRunEvent = { "sequence": number; "type": string; "data"?: unknown; "at": string; };
 
+export type SessionActivityActiveTime = { "total_ms": number; "turns": number; "turn_started_at"?: number; "turn_base_ms": number; "live"?: SessionActivityLiveActiveTime; };
+
+export type SessionActivityLiveActiveTime = { "active_ms": number; "active_as_of": number; "blocked": boolean; "before_turn"?: boolean; };
+
 export type SessionActivityMetrics = { "input_tokens": number; "output_tokens": number; "cached_input_tokens": number; "cache_write_tokens": number; "tool_calls": number; "llm_turns": number; };
 
-export type SessionActivityResponse = { "cells"?: (CoreCodeModeCellSummary)[]; "session_id": string; "metrics"?: SessionActivityMetrics; "agents": (ChildRunProjection)[] | null; "jobs": (ActivityJobRun)[] | null; "agents_availability": string; "jobs_availability": string; "agents_partial": boolean; "jobs_partial": boolean; };
+export type SessionActivityResponse = { "active"?: SessionActivityActiveTime; "cells"?: (CoreCodeModeCellSummary)[]; "session_id": string; "metrics"?: SessionActivityMetrics; "agents": (ChildRunProjection)[] | null; "jobs": (ActivityJobRun)[] | null; "agents_availability": string; "jobs_availability": string; "agents_partial": boolean; "jobs_partial": boolean; };
 
 export type SessionInterruptRequest = { "message": string; "content": unknown; "steering_id": string; "client_message_id"?: string; "delivery"?: string; "expected_response_id"?: string; "expected_run_epoch"?: number; };
 
@@ -88,11 +92,17 @@ export type WebPlanSummary = { "version": number; "step_count": number; "complet
 
 export type WebSelectedSessionEntry = WebSessionEntry & { "metrics"?: WebSessionMetrics; "file_change_summary": WebFileChangeSummary; "plan_summary": WebPlanSummary | null; "context_usage": ServeContextUsage | null; };
 
-export type WebSessionEntry = AuthorshipSessionFields & { "id": string; "number"?: number; "name"?: string; "short_title": string; "long_title": string; "mode"?: SessionSessionMode; "origin"?: SessionSessionOrigin; "provider"?: string; "model"?: string; "agent"?: string; "project_id"?: string; "project_name"?: string; "cwd"?: string; "worktree_dir"?: string; "archived": boolean; "pinned": boolean; "pin_order"?: number; "created_at": number; "last_message_at": number; "message_count": number; "attention_store_instance_id"?: string; "attention_seq"?: number; "attention_response_id"?: string; "attention_final_rev"?: number; "seen_through_seq"?: number; "seen_rev": number; "seen_source"?: string; "attention_unseen"?: boolean; "attention_outcome"?: SessionResponseRunState; "attention_terminal_at"?: number; "parent_session_id"?: string; "delegated"?: boolean; };
+export type WebSessionEntry = AuthorshipSessionFields & { "id": string; "number"?: number; "name"?: string; "short_title": string; "long_title": string; "mode"?: SessionSessionMode; "origin"?: SessionSessionOrigin; "provider"?: string; "model"?: string; "agent"?: string; "project_id"?: string; "project_name"?: string; "cwd"?: string; "worktree_dir"?: string; "archived": boolean; "pinned": boolean; "pin_order"?: number; "created_at": number; "last_message_at": number; "message_count": number; "attention_store_instance_id"?: string; "attention_seq"?: number; "attention_response_id"?: string; "attention_final_rev"?: number; "seen_through_seq"?: number; "seen_rev": number; "seen_source"?: string; "attention_unseen"?: boolean; "attention_outcome"?: SessionResponseRunState; "attention_terminal_at"?: number; "branch_parent_session_id"?: string; "branch_parent_number"?: number; "parent_session_id"?: string; "delegated"?: boolean; };
 
 export type WebSessionMetrics = SessionActivityMetrics;
 
 export type AuthorshipSessionFields = { "created_by"?: SessionAuthor; "participants"?: (SessionAuthor)[]; "participant_count"?: number; };
+
+export type WirePathNotesCancellation = { "cancelled": boolean; "note_saved": boolean; "status"?: WirePathNotesStatus; };
+
+export type WirePathNotesStatus = { "state": string; "mode"?: string; "focus"?: string; "source_session_id"?: string; "source_messages"?: number; "omitted_messages"?: number; "read_files"?: (string)[]; "modified_files"?: (string)[]; "model"?: string; "started_at"?: string; "writing_at"?: string; "preview"?: string; };
+
+export type WirePreparePathNotesResponse = { "ready": boolean; "reused"?: boolean; "limited"?: boolean; "message"?: string; "note_saved": boolean; "cancelled"?: boolean; };
 
 export type HubStatus = { "reachable": boolean; "state": string; "latency_ms": number; "version"?: string; "agent"?: string; "capabilities"?: (string)[]; "details"?: Record<string, string>; "error"?: string; };
 

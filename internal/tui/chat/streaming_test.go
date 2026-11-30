@@ -306,13 +306,16 @@ func TestDeferredBoundaryDoesNotClobberPostCompactionStreamingContext(t *testing
 	m.contextEstimateMu.Unlock()
 
 	m.applyNextPendingCompactionToUI(3)
+	if m.sess.CacheRoutingID == "" || m.sess.CacheRoutingID != result.CacheRoutingID {
+		t.Fatalf("in-memory cache routing ID = %q, want compaction routing ID %q", m.sess.CacheRoutingID, result.CacheRoutingID)
+	}
 	contextMessages := m.buildMessagesForContextEstimate()
 	if got := core.MessageText(contextMessages[len(contextMessages)-1]); got != "post-compaction assistant" {
 		t.Fatalf("deferred boundary clobbered post-compaction context: %#v", contextMessages)
 	}
 }
 
-func TestEnsureContextMessagesResetsBaselineWhenMutatingPrefix(t *testing.T) {
+func TestOpenTurnResetsBaselineWhenMutatingPrefix(t *testing.T) {
 	baseMessages := []session.Message{
 		{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hello"}}, TextContent: "hello", Sequence: 0},
 		{Role: core.RoleAssistant, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}, TextContent: "hi", Sequence: 1},
@@ -346,7 +349,9 @@ func TestEnsureContextMessagesResetsBaselineWhenMutatingPrefix(t *testing.T) {
 			m.engine.SetContextEstimateBaseline(100_000, len(baseMessages))
 			tt.setup(m)
 
-			m.ensureContextMessages()
+			if _, err := m.openTurn(m.newUserTurn([]core.Part{{Type: core.PartText, Text: "next"}}, "next"), "next"); err != nil {
+				t.Fatal(err)
+			}
 
 			if total, count := m.engine.ContextEstimateBaseline(); total != 0 || count != 0 {
 				t.Fatalf("ContextEstimateBaseline() = (%d, %d), want (0, 0)", total, count)
@@ -744,7 +749,11 @@ func TestSteeringDuringToolTurnDoesNotDoublePersist(t *testing.T) {
 		t.Fatal("expected EventSteering to fire")
 	}
 
-	time.Sleep(50 * time.Millisecond) // allow any lingering callback goroutines to settle
+	// Close joins the engine's producer, including its synchronous persistence
+	// callbacks; a sleep cannot provide a stronger settlement guarantee.
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 
 	msgs, err := store.GetMessages(context.Background(), sess.ID, 0, 0)
 	if err != nil {

@@ -180,9 +180,12 @@ func (s *SQLiteStore) setCurrentColumns() {
 	s.hasPinned = true
 	s.hasPinOrder = true
 	s.hasModelPolicy = true
+	s.hasCacheRoutingID = true
 	s.hasTitleSkippedAt = true
 	s.hasLastUserMessageAt = true
 	s.hasLastMessageAt = true
+	s.hasActiveTime = true
+	s.hasTurnActiveFence = true
 	s.hasLastContextWindow = true
 	s.hasLastTotalTokens = true
 	s.hasLastMessageCount = true
@@ -243,6 +246,9 @@ func (s *SQLiteStore) probeBranchTable() {
 // more optional columns existed, so callers use these flags to build compatible
 // SELECT/UPDATE statements.
 func (s *SQLiteStore) probeSessionColumns() {
+	// A same-snapshot timing projection needs the checkpoint column as well
+	// as the counters; older or partial schemas may lack the lifecycle table.
+	hasRunTiming, _ := sqliteutil.ColumnExists(s.db, "serve_response_lifecycle", "active_ms")
 	rows, err := s.db.Query("PRAGMA table_info(sessions)")
 	if err != nil {
 		return
@@ -273,6 +279,8 @@ func (s *SQLiteStore) probeSessionColumns() {
 			s.hasPinned = true
 		case "model_policy":
 			s.hasModelPolicy = true
+		case "cache_routing_id":
+			s.hasCacheRoutingID = true
 		case "pin_order":
 			s.hasPinOrder = true
 		case "title_skipped_at":
@@ -281,6 +289,10 @@ func (s *SQLiteStore) probeSessionColumns() {
 			s.hasLastUserMessageAt = true
 		case "last_message_at":
 			s.hasLastMessageAt = true
+		case "turn_active_fence":
+			s.hasTurnActiveFence = true
+		case "has_active_time":
+			s.hasActiveTime = hasRunTiming
 		case "last_context_window":
 			s.hasLastContextWindow = true
 		case "last_total_tokens":
@@ -421,7 +433,7 @@ func (s *SQLiteStore) sessionSelectCols() string {
 	} else {
 		base += ", NULL AS model_policy"
 	}
-	return base + ", " + s.createdByColumn("")
+	return base + ", " + s.createdByColumn("") + ", " + s.branchParentSessionColumns() + ", " + s.cacheRoutingIDColumn() + ", " + s.activeTimeColumns("")
 }
 
 // scanSessionRow scans a session row into a Session struct. The flags
@@ -469,7 +481,7 @@ func scanSessionRow(row *sql.Row, hasGeneratedTitles, hasCacheWriteTokens, hasCo
 		scanArgs = append(scanArgs, &sess.CompactionCount)
 	}
 
-	scanArgs = append(scanArgs, &modelPolicyRaw, &sess.CreatedBy)
+	scanArgs = append(scanArgs, &modelPolicyRaw, &sess.CreatedBy, &sess.BranchParentSessionID, &sess.BranchParentNumber, &sess.CacheRoutingID, &sess.ActiveMs, &sess.ActiveTurns, &sess.TurnStartedAt, &sess.TurnActiveBaseMs, &sess.HasActiveTime, &sess.RunningTimedFence, &sess.TurnActiveFence)
 	err := row.Scan(scanArgs...)
 	if err == sql.ErrNoRows {
 		return nil, nil

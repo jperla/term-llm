@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/term-llm/term-llm/internal/agents"
+	"github.com/term-llm/term-llm/internal/app/serve/branchnotes"
+	"github.com/term-llm/term-llm/internal/app/serve/notification"
 	"github.com/term-llm/term-llm/internal/app/serve/wire"
 	"github.com/term-llm/term-llm/internal/app/uploads"
 	"github.com/term-llm/term-llm/internal/linkeddevices"
@@ -140,7 +142,7 @@ func (s *serveServer) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx = session.ContextWithNotificationOrigin(ctx, s.notificationOrigin(r))
+	ctx = session.ContextWithNotificationOrigin(ctx, s.notifications.Origin(s, r, isFirstPartyUIResponseRequest(r)))
 	r = r.WithContext(ctx)
 	s.handleResolvedResponses(w, r, ctx, resolvedResponsesRequest{
 		firstParty:         firstParty,
@@ -299,7 +301,7 @@ func (s *serveServer) prepareResponsesSessionAdmission(w http.ResponseWriter, r 
 	if req.Stream && (runIdempotencyKey != "" || wantsLinkedToolReceipt(r, req)) {
 		var fingerprintErr error
 		requestFingerprint, fingerprintErr = responseRequestFingerprint(req)
-		requestFingerprint = notificationRequestFingerprint(r, requestFingerprint)
+		requestFingerprint = notification.RequestFingerprint(r, requestFingerprint)
 		if fingerprintErr != nil {
 			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "failed to fingerprint response request")
 			return responsesSessionAdmission{}, true
@@ -406,9 +408,8 @@ func (s *serveServer) resolveResponsesSession(w http.ResponseWriter, r *http.Req
 			sessionID = session.NewID()
 		}
 		w.Header().Set("x-session-id", sessionID)
-		// External Responses API semantics: no previous_response_id means the
-		// supplied input is the new whole conversation for this persisted ID.
-		*replaceHistory = true
+		// External Responses semantics: the input replaces this ID's conversation.
+		*replaceHistory = !branchnotes.AwaitsFirstTurn(ctx, s.store, sessionID)
 	}
 	return resolvedResponsesSession{
 		sessionID:          sessionID,
@@ -473,25 +474,20 @@ func (s *serveServer) validateRuntimePreviousResponse(w http.ResponseWriter, ctx
 	return true
 }
 
-func (s *serveServer) prepareResolvedResponseAdmission(w http.ResponseWriter, r *http.Request, ctx context.Context, rr resolvedResponsesRequest, inputMessages []core.Message, sessionID, idempotencyScope, idempotencyKey string) (serveWorkspaceBinding, func(), bool) {
-	release := func() {}
-	keepAdmission := false
-	defer func() {
-		if !keepAdmission {
-			release()
-		}
-	}()
+func (s *serveServer) prepareResolvedResponseAdmission(w http.ResponseWriter, r *http.Request, ctx context.Context, rr resolvedResponsesRequest, inputMessages []core.Message, sessionID, idempotencyScope, idempotencyKey string) (_ serveWorkspaceBinding, _ func(), stop bool) {
 	if isFirstPartyUIResponseRequest(r) && len(responseClientMessageIDs(inputMessages)) == 0 {
 		assignFinalResponseClientMessageID(inputMessages, rr.req.ClientMessageID)
 	}
-	if rr.req.Stream && idempotencyKey != "" {
-		admissionRelease, err := s.ensureResponseRuns().admitIdempotency(ctx, idempotencyScope, idempotencyKey)
-		if err != nil {
-			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", err.Error())
-			return serveWorkspaceBinding{}, func() {}, true
-		}
-		release = admissionRelease
+	release, err := s.claimResponsePreparation(ctx, rr, sessionID, idempotencyScope, idempotencyKey)
+	if err != nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", err.Error())
+		return serveWorkspaceBinding{}, func() {}, true
 	}
+	defer func() {
+		if stop {
+			release()
+		}
+	}()
 	_, paired := linkeddevices.DeviceFromRequest(r)
 	binding, err := s.resolveWorkspace(ctx, serveWorkspaceRequest{
 		SessionID: sessionID, ProjectID: rr.req.ProjectID, WorktreeDir: rr.req.WorktreeDir,
@@ -515,7 +511,6 @@ func (s *serveServer) prepareResolvedResponseAdmission(w http.ResponseWriter, r 
 			w.Header().Set("x-session-id", run.sessionID)
 			w.Header().Set("x-response-id", run.id)
 			s.setReplaySessionNumberHeader(ctx, w, run.sessionID)
-			keepAdmission = true
 			release()
 			s.streamResponseRunEvents(ctx, w, run, 0)
 			return serveWorkspaceBinding{}, func() {}, true
@@ -526,11 +521,10 @@ func (s *serveServer) prepareResolvedResponseAdmission(w http.ResponseWriter, r 
 		writeOpenAIError(w, http.StatusForbidden, "permission_error", err.Error())
 		return serveWorkspaceBinding{}, func() {}, true
 	}
-	if s.commitActiveForSession(ctx, sessionID) {
+	if s.commitFeature().ActiveForSession(ctx, sessionID) {
 		writeOpenAIError(w, http.StatusConflict, "conflict_error", "a commit workflow is active for this session or checkout")
 		return serveWorkspaceBinding{}, func() {}, true
 	}
-	keepAdmission = true
 	return binding, release, false
 }
 
@@ -806,7 +800,7 @@ func (s *serveServer) handleResolvedResponses(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	s.executeSynchronousResponse(ctx, w, runtime, stateful, replaceHistory, inputMessages, llmReq, sessionID, previousResponseID, modelSwapExec, resetResponseIDsOnSuccess)
+	s.executeSynchronousResponse(ctx, w, runtime, stateful, replaceHistory, inputMessages, llmReq, sessionID, previousResponseID, modelSwapExec, resetResponseIDsOnSuccess, releaseAdmission)
 }
 func (s *serveServer) populateResponsesToolResultNames(ctx context.Context, sessionID string, runtime *serveRuntime, messages []core.Message) {
 	missing := missingResponsesToolResultNames(messages)
@@ -977,6 +971,7 @@ func appendResponsePassthroughTools(serverTools []core.ToolSpec, passthroughTool
 func (s *serveServer) streamResponses(ctx context.Context, w http.ResponseWriter, runtime *serveRuntime, stateful bool, replaceHistory bool, inputMessages []core.Message, llmReq core.Request, sessionID string, previousResponseID string, resetResponseIDsOnSuccess bool, modelSwap *responseModelSwapExecution, idempotencyKey, idempotencyScope, requestFingerprint string, firstParty bool, onDone, onAdmissionDone func()) bool {
 	ctx, runner, closeForeground := s.typedForegroundClientToolRunner(ctx, runtime, llmReq.Tools, firstParty)
 	defer closeForeground()
+	turn := s.notifications.TurnAdmission(s, ctx, inputMessages, previousResponseID)
 	return s.streamResponseRun(ctx, w, runtime, stateful, replaceHistory, inputMessages, llmReq, sessionID, startResponseRunOptions{
 		clientToolRunner:          runner,
 		previousResponseID:        previousResponseID,
@@ -985,7 +980,8 @@ func (s *serveServer) streamResponses(ctx context.Context, w http.ResponseWriter
 		idempotencyKey:            idempotencyKey,
 		idempotencyScope:          idempotencyScope,
 		requestFingerprint:        requestFingerprint,
-		notificationTurn:          s.notificationTurnAdmission(ctx, inputMessages, previousResponseID),
+		notificationTurn:          turn,
+		startsActiveTurn:          turn != nil && turn.Human, // Ordinary chat messages take this path, not the branch stream.
 		onDone:                    onDone,
 		onAdmissionDone:           onAdmissionDone,
 	})

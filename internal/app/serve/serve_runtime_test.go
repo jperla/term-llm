@@ -421,12 +421,15 @@ func TestServeRuntimeOwnedEngineResetsStatelessConversation(t *testing.T) {
 	}
 }
 
-func TestServeRuntimeNonPersistentRunsStillExecute(t *testing.T) {
+// A run without a store still executes. A run whose store cannot set up its
+// session must not: stateful or not, its turn would never be saved.
+func TestServeRuntimeRunsOnlyWhenItsSessionCanPersist(t *testing.T) {
 	storeErr := errors.New("database unavailable")
 	tests := []struct {
 		name     string
 		stateful bool
 		store    session.Store
+		refused  bool
 	}{
 		{
 			name:     "stateless with failing store",
@@ -435,6 +438,7 @@ func TestServeRuntimeNonPersistentRunsStillExecute(t *testing.T) {
 				Store: newServeRuntimeTestStore(),
 				err:   storeErr,
 			},
+			refused: true,
 		},
 		{
 			name:     "stateful with store disabled",
@@ -460,6 +464,12 @@ func TestServeRuntimeNonPersistentRunsStillExecute(t *testing.T) {
 				core.Request{SessionID: "sess-non-persistent"},
 				func(core.Event) error { return nil },
 			)
+			if tc.refused {
+				if !errors.Is(err, errServeSessionPersistence) || len(provider.Requests) != 0 {
+					t.Fatalf("RunWithEvents() error = %v with %d provider requests, want %v and none", err, len(provider.Requests), errServeSessionPersistence)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("RunWithEvents() error = %v", err)
 			}
@@ -1500,19 +1510,11 @@ func TestServeRuntimeCloseCancelsActiveRun(t *testing.T) {
 		t.Fatal("run did not start streaming")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	waitForServeCondition(t, 2*time.Second, func() bool {
 		rt.interruptMu.Lock()
-		active := rt.activeInterrupt
-		rt.interruptMu.Unlock()
-		if active != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("run did not publish interrupt state")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		defer rt.interruptMu.Unlock()
+		return rt.activeInterrupt != nil
+	}, "run to publish interrupt state")
 
 	closeDone := make(chan struct{})
 	go func() {
@@ -1580,7 +1582,10 @@ func TestServeRuntimePersistsInputBeforeFirstProviderEvent(t *testing.T) {
 	}
 }
 
-func TestServeRuntimeRetriesInitialSnapshotBeforeAppending(t *testing.T) {
+// A failed initial snapshot refuses the run before the provider is called, so
+// no answer or tool effect can belong to an unsaved turn. The caller's retry of
+// the same input then commits the whole transcript.
+func TestServeRuntimeRefusesRunWhenInitialSnapshotFails(t *testing.T) {
 	store := newServeRuntimeTestStore()
 	store.replaceFailures[1] = errors.New("initial snapshot failed")
 
@@ -1602,16 +1607,33 @@ func TestServeRuntimeRetriesInitialSnapshotBeforeAppending(t *testing.T) {
 		},
 	}
 
-	result, err := rt.Run(context.Background(), true, false, []core.Message{serveRuntimeTextMessage(core.RoleUser, "current user")}, core.Request{
-		SessionID:   "sess-1",
-		Tools:       []core.ToolSpec{tool.Spec()},
-		ToolChoice:  core.ToolChoice{Mode: core.ToolChoiceAuto},
-		MaxTurns:    4,
-		Search:      false,
-		Debug:       false,
-		DebugRaw:    false,
-		Temperature: 0,
-	})
+	run := func() (serveRunResult, error) {
+		return rt.Run(context.Background(), true, false, []core.Message{serveRuntimeTextMessage(core.RoleUser, "current user")}, core.Request{
+			SessionID:  "sess-1",
+			Tools:      []core.ToolSpec{tool.Spec()},
+			ToolChoice: core.ToolChoice{Mode: core.ToolChoiceAuto},
+			MaxTurns:   4,
+		})
+	}
+	if _, err := run(); !errors.Is(err, errServeSessionPersistence) {
+		t.Fatalf("Run() with failed initial snapshot error = %v, want %v", err, errServeSessionPersistence)
+	}
+	if provider.calls != 0 {
+		t.Fatalf("provider calls after refused run = %d, want 0", provider.calls)
+	}
+	rt.sideQuestion.mu.Lock()
+	anchored := append([]core.Message(nil), rt.sideQuestion.anchor.Messages...)
+	rt.sideQuestion.mu.Unlock()
+	for _, msg := range anchored {
+		if core.MessageText(msg) == "current user" {
+			t.Fatal("side questions see the refused, unsaved input")
+		}
+	}
+	if sess, err := store.Get(context.Background(), "sess-1"); err != nil || sess.Status != session.StatusError {
+		t.Fatalf("session after refused run = %+v (%v), want status %q", sess, err, session.StatusError)
+	}
+
+	result, err := run()
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}
@@ -2159,7 +2181,9 @@ type serveRuntimeSnapshotErrProvider struct {
 }
 
 type serveRuntimeDisconnectDuringStreamStream struct {
-	index int
+	ctx           context.Context
+	holdBeforeEOF bool
+	index         int
 }
 
 func (s *serveRuntimeDisconnectDuringStreamStream) Recv() (core.Event, error) {
@@ -2169,11 +2193,13 @@ func (s *serveRuntimeDisconnectDuringStreamStream) Recv() (core.Event, error) {
 		return core.Event{Type: core.EventTextDelta, Text: "partial text"}, nil
 	case 1:
 		s.index++
-		time.Sleep(50 * time.Millisecond)
 		return core.Event{Type: core.EventTextDelta, Text: " ignored"}, nil
 	case 2:
 		s.index++
-		time.Sleep(50 * time.Millisecond)
+		if s.holdBeforeEOF && s.ctx != nil {
+			<-s.ctx.Done()
+			return core.Event{}, s.ctx.Err()
+		}
 		return core.Event{}, io.EOF
 	default:
 		return core.Event{}, io.EOF
@@ -2184,7 +2210,9 @@ func (s *serveRuntimeDisconnectDuringStreamStream) Close() error {
 	return nil
 }
 
-type serveRuntimeDisconnectDuringStreamProvider struct{}
+type serveRuntimeDisconnectDuringStreamProvider struct {
+	holdBeforeEOF bool
+}
 
 func (p *serveRuntimeDisconnectDuringStreamProvider) Name() string {
 	return "serve-runtime-disconnect-during-stream"
@@ -2197,7 +2225,7 @@ func (p *serveRuntimeDisconnectDuringStreamProvider) Capabilities() core.Capabil
 }
 
 func (p *serveRuntimeDisconnectDuringStreamProvider) Stream(ctx context.Context, req core.Request) (core.Stream, error) {
-	return &serveRuntimeDisconnectDuringStreamStream{}, nil
+	return &serveRuntimeDisconnectDuringStreamStream{ctx: ctx, holdBeforeEOF: p.holdBeforeEOF}, nil
 }
 
 func (p *serveRuntimeSnapshotErrProvider) Name() string { return "serve-runtime-snap-err" }
@@ -2334,7 +2362,7 @@ func TestServeRuntimeSnapshotCallbackPreservesEngineDeadline(t *testing.T) {
 func TestServeRuntimePersistsPartialAssistantTextOnErrorBeforeCallbacks(t *testing.T) {
 	store := newServeRuntimeTestStore()
 	disconnectErr := errors.New("client disconnected")
-	provider := &serveRuntimeDisconnectDuringStreamProvider{}
+	provider := &serveRuntimeDisconnectDuringStreamProvider{holdBeforeEOF: true}
 	tool := &serveRuntimeTestTool{}
 	registry := engine.NewToolRegistry()
 	registry.Register(tool)
@@ -2418,7 +2446,7 @@ func TestServeRuntimeTerminalHandoffPersistsTaggedPartialOutput(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newServeRuntimeTestStore()
-			provider := &serveRuntimeDisconnectDuringStreamProvider{}
+			provider := &serveRuntimeDisconnectDuringStreamProvider{holdBeforeEOF: tc.cancelled}
 			rt := &serveRuntime{provider: provider, providerKey: provider.Name(), engine: engine.NewEngine(provider, nil), store: store, defaultModel: "test-model"}
 			sessionID := "sess-terminal-" + tc.name
 			run := newResponseRun("resp-terminal-"+tc.name, sessionID, "", "test-model", time.Now().Unix(), nil)

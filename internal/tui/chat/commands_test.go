@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"charm.land/bubbles/v2/textarea"
@@ -2471,6 +2472,27 @@ func TestUpdate_CompactDone_SuccessUsesFooterMessage(t *testing.T) {
 	}
 }
 
+func TestUpdate_CompactDone_RotatesCacheRoutingID(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		store session.Store
+	}{
+		{"without store", nil},
+		{"failed refresh", &mockStore{getErr: errors.New("refresh failed")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newTestChatModel(false)
+			m.store = tc.store
+			m.sess = &session.Session{ID: "session", CacheRoutingID: "old-routing-id"}
+			result := &engine.CompactionResult{CacheRoutingID: "new-routing-id", NewMessages: []core.Message{core.UserText("summary")}}
+			updated, _ := m.Update(compactDoneMsg{result: result})
+			if got := updated.(*Model).sess.CacheRoutingID; got != result.CacheRoutingID {
+				t.Fatalf("in-memory cache routing ID = %q, want %q", got, result.CacheRoutingID)
+			}
+		})
+	}
+}
+
 func TestUpdate_CompactDone_PersistErrorDoesNotMutateMemory(t *testing.T) {
 	store := &mockStore{compactErr: errors.New("disk full")}
 	m := newTestChatModel(false)
@@ -3675,7 +3697,7 @@ func waitForHandoverChildPID(t *testing.T, path string) int {
 				return pid
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 	}
 
 	t.Fatalf("timed out waiting for child pid file %s", path)
@@ -3690,7 +3712,7 @@ func waitForProcessExit(t *testing.T, pid int) {
 		if testutil.ProcessHasExited(pid) {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 	}
 
 	t.Fatalf("timed out waiting for process %d to exit", pid)
@@ -4284,28 +4306,7 @@ func TestResolveWorktreeTargetRejectsUnknownManagedName(t *testing.T) {
 
 func newGitRepoForChatWorktreeTest(t *testing.T) string {
 	t.Helper()
-	repo := filepath.Join(t.TempDir(), "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatalf("MkdirAll repo: %v", err)
-	}
-	runGitForChatWorktreeTest(t, repo, "init", "-q")
-	gitConfig, err := os.OpenFile(filepath.Join(repo, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatalf("Open git config: %v", err)
-	}
-	if _, err := gitConfig.WriteString("\n[user]\n\tname = Test User\n\temail = test@example.com\n"); err != nil {
-		_ = gitConfig.Close()
-		t.Fatalf("Write git config: %v", err)
-	}
-	if err := gitConfig.Close(); err != nil {
-		t.Fatalf("Close git config: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o644); err != nil {
-		t.Fatalf("WriteFile README: %v", err)
-	}
-	runGitForChatWorktreeTest(t, repo, "add", "README.md")
-	runGitForChatWorktreeTest(t, repo, "commit", "-q", "-m", "init")
-	return repo
+	return copyChatGitFixture(t, "worktree", "README.md", "hello\n")
 }
 
 func runGitForChatWorktreeTest(t *testing.T, dir string, args ...string) {
@@ -5554,22 +5555,24 @@ func TestShareProviderGuidanceIncludesNotesHelpPrivacyAndOrphanWarning(t *testin
 }
 
 func TestShareProgressFooterPersistsPastTransientTimer(t *testing.T) {
-	publisher := &recordingSharePublisher{caps: defaultShareCapabilities()}
-	installSharePublisher(t, publisher)
-	m := newCmdTestModel(&mockStore{})
-	m.sess = &session.Session{ID: "share-progress"}
-	_, oldTimer := m.showFooterMuted("older notice")
-	oldClear := oldTimer().(footerMessageClearMsg)
-	result, cmd := m.ExecuteCommand("/share")
-	m = result.(*Model)
-	if cmd == nil || !m.shareInFlight || m.footerMessage != "Loading sharing provider…" {
-		t.Fatalf("progress state inFlight=%v footer=%q cmd=%v", m.shareInFlight, m.footerMessage, cmd != nil)
-	}
-	updated, _ := m.Update(oldClear)
-	m = updated.(*Model)
-	if m.footerMessage != "Loading sharing provider…" {
-		t.Fatalf("old transient timer cleared active progress: %q", m.footerMessage)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		publisher := &recordingSharePublisher{caps: defaultShareCapabilities()}
+		installSharePublisher(t, publisher)
+		m := newCmdTestModel(&mockStore{})
+		m.sess = &session.Session{ID: "share-progress"}
+		_, oldTimer := m.showFooterMuted("older notice")
+		oldClear := oldTimer().(footerMessageClearMsg)
+		result, cmd := m.ExecuteCommand("/share")
+		m = result.(*Model)
+		if cmd == nil || !m.shareInFlight || m.footerMessage != "Loading sharing provider…" {
+			t.Fatalf("progress state inFlight=%v footer=%q cmd=%v", m.shareInFlight, m.footerMessage, cmd != nil)
+		}
+		updated, _ := m.Update(oldClear)
+		m = updated.(*Model)
+		if m.footerMessage != "Loading sharing provider…" {
+			t.Fatalf("old transient timer cleared active progress: %q", m.footerMessage)
+		}
+	})
 }
 
 func TestShareRawReasoningRequiresExplicitRawArgument(t *testing.T) {

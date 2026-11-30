@@ -11,6 +11,7 @@ import (
 	"time"
 
 	progressive "github.com/term-llm/term-llm/internal/app/runtime/progressive"
+	servejobs "github.com/term-llm/term-llm/internal/app/serve/jobs"
 	"github.com/term-llm/term-llm/internal/llm/core"
 )
 
@@ -37,7 +38,7 @@ func TestJobsV2OnceProgramRunLifecycle(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v2/jobs", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	srv.handleJobsV2(rr, req)
+	srv.jobsHTTP().Jobs(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want %d body=%s", rr.Code, http.StatusCreated, rr.Body.String())
 	}
@@ -50,11 +51,10 @@ func TestJobsV2OnceProgramRunLifecycle(t *testing.T) {
 		t.Fatalf("missing job id")
 	}
 
-	deadline := time.Now().Add(8 * time.Second)
-	for {
+	waitForServeCondition(t, 8*time.Second, func() bool {
 		listReq := httptest.NewRequest(http.MethodGet, "/v2/runs?job_id="+created.ID, nil)
 		listRR := httptest.NewRecorder()
-		srv.handleRunsV2(listRR, listReq)
+		srv.jobsHTTP().Runs(listRR, listReq)
 		if listRR.Code != http.StatusOK {
 			t.Fatalf("runs status = %d, want 200 body=%s", listRR.Code, listRR.Body.String())
 		}
@@ -71,19 +71,15 @@ func TestJobsV2OnceProgramRunLifecycle(t *testing.T) {
 				if !strings.Contains(run.Stdout, "hello-jobs-v2") {
 					t.Fatalf("stdout = %q, want contains hello-jobs-v2", run.Stdout)
 				}
-				break
+				return true
 			}
 		}
-
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for one-off job run")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return false
+	}, "one-off job run to succeed")
 
 	jobReq := httptest.NewRequest(http.MethodGet, "/v2/jobs/"+created.ID, nil)
 	jobRR := httptest.NewRecorder()
-	srv.handleJobV2ByID(jobRR, jobReq)
+	srv.jobsHTTP().JobByID(jobRR, jobReq)
 	if jobRR.Code != http.StatusOK {
 		t.Fatalf("job get status = %d, want 200", jobRR.Code)
 	}
@@ -143,7 +139,7 @@ func TestJobsV2RunsSummaryOmitsOutputPayload(t *testing.T) {
 	srv := &serveServer{jobsV2: mgr}
 	listReq := httptest.NewRequest(http.MethodGet, "/v2/runs?summary=1&job_id="+job.ID, nil)
 	listRR := httptest.NewRecorder()
-	srv.handleRunsV2(listRR, listReq)
+	srv.jobsHTTP().Runs(listRR, listReq)
 	if listRR.Code != http.StatusOK {
 		t.Fatalf("summary runs status = %d, want 200 body=%s", listRR.Code, listRR.Body.String())
 	}
@@ -166,7 +162,7 @@ func TestJobsV2RunsSummaryOmitsOutputPayload(t *testing.T) {
 
 	summaryDetailReq := httptest.NewRequest(http.MethodGet, "/v2/runs/"+run.ID+"?summary=true", nil)
 	summaryDetailRR := httptest.NewRecorder()
-	srv.handleRunV2ByID(summaryDetailRR, summaryDetailReq)
+	srv.jobsHTTP().RunByID(summaryDetailRR, summaryDetailReq)
 	if summaryDetailRR.Code != http.StatusOK {
 		t.Fatalf("summary detail status = %d, want 200 body=%s", summaryDetailRR.Code, summaryDetailRR.Body.String())
 	}
@@ -183,7 +179,7 @@ func TestJobsV2RunsSummaryOmitsOutputPayload(t *testing.T) {
 
 	detailReq := httptest.NewRequest(http.MethodGet, "/v2/runs/"+run.ID, nil)
 	detailRR := httptest.NewRecorder()
-	srv.handleRunV2ByID(detailRR, detailReq)
+	srv.jobsHTTP().RunByID(detailRR, detailReq)
 	if detailRR.Code != http.StatusOK {
 		t.Fatalf("detail run status = %d, want 200 body=%s", detailRR.Code, detailRR.Body.String())
 	}
@@ -217,7 +213,7 @@ func TestJobsV2ManualTriggerAndCancel(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v2/jobs", strings.NewReader(createBody))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	srv.handleJobsV2(rr, req)
+	srv.jobsHTTP().Jobs(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want 201 body=%s", rr.Code, rr.Body.String())
 	}
@@ -228,7 +224,7 @@ func TestJobsV2ManualTriggerAndCancel(t *testing.T) {
 
 	triggerReq := httptest.NewRequest(http.MethodPost, "/v2/jobs/"+job.ID+"/trigger", nil)
 	triggerRR := httptest.NewRecorder()
-	srv.handleJobV2ByID(triggerRR, triggerReq)
+	srv.jobsHTTP().JobByID(triggerRR, triggerReq)
 	if triggerRR.Code != http.StatusAccepted {
 		t.Fatalf("trigger status = %d, want 202 body=%s", triggerRR.Code, triggerRR.Body.String())
 	}
@@ -237,39 +233,24 @@ func TestJobsV2ManualTriggerAndCancel(t *testing.T) {
 		t.Fatalf("decode run: %v", err)
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for {
+	waitForServeCondition(t, 3*time.Second, func() bool {
 		current, err := mgr.GetRun(run.ID)
-		if err == nil && (current.Status == jobsV2RunRunning || current.Status == jobsV2RunClaimed) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("run did not start in time")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return err == nil && (current.Status == jobsV2RunRunning || current.Status == jobsV2RunClaimed)
+	}, "run to start")
 
 	cancelReq := httptest.NewRequest(http.MethodPost, "/v2/runs/"+run.ID+"/cancel", nil)
 	cancelRR := httptest.NewRecorder()
-	srv.handleRunV2ByID(cancelRR, cancelReq)
+	srv.jobsHTTP().RunByID(cancelRR, cancelReq)
 	if cancelRR.Code != http.StatusOK {
 		t.Fatalf("cancel status = %d, want 200 body=%s", cancelRR.Code, cancelRR.Body.String())
 	}
 
 	// Allow generous time for: SIGKILL delivery → process exit → WaitDelay pipe
 	// drain → cmd.Output() return → ctx.Err() check → finishRun DB write → poll.
-	deadline = time.Now().Add(10 * time.Second)
-	for {
+	waitForServeCondition(t, 10*time.Second, func() bool {
 		current, err := mgr.GetRun(run.ID)
-		if err == nil && current.Status == jobsV2RunCancelled {
-			break
-		}
-		if time.Now().After(deadline) {
-			current, _ := mgr.GetRun(run.ID)
-			t.Fatalf("run did not cancel in time, last status=%s", current.Status)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return err == nil && current.Status == jobsV2RunCancelled
+	}, "run to cancel")
 }
 
 func TestJobsV2CreateDefaultsEnabledWhenOmitted(t *testing.T) {
@@ -291,7 +272,7 @@ func TestJobsV2CreateDefaultsEnabledWhenOmitted(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v2/jobs", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	srv.handleJobsV2(rr, req)
+	srv.jobsHTTP().Jobs(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want 201 body=%s", rr.Code, rr.Body.String())
 	}
@@ -324,7 +305,7 @@ func TestJobsV2CreateRespectsExplicitDisabled(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v2/jobs", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	srv.handleJobsV2(rr, req)
+	srv.jobsHTTP().Jobs(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want 201 body=%s", rr.Code, rr.Body.String())
 	}
@@ -360,7 +341,7 @@ func TestJobsV2PatchPreservesEnabledWhenOmitted(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPatch, "/v2/jobs/"+created.ID, strings.NewReader(`{"name":"renamed"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	srv.handleJobV2ByID(rr, req)
+	srv.jobsHTTP().JobByID(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("patch status = %d, want 200 body=%s", rr.Code, rr.Body.String())
 	}
@@ -399,7 +380,7 @@ func TestJobsV2PatchRespectsExplicitDisabled(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPatch, "/v2/jobs/"+created.ID, strings.NewReader(`{"enabled":false}`))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	srv.handleJobV2ByID(rr, req)
+	srv.jobsHTTP().JobByID(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("patch status = %d, want 200 body=%s", rr.Code, rr.Body.String())
 	}
@@ -433,7 +414,7 @@ func TestJobsV2RunEventsEndpoint(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v2/jobs", strings.NewReader(createBody))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	srv.handleJobsV2(rr, req)
+	srv.jobsHTTP().Jobs(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want 201 body=%s", rr.Code, rr.Body.String())
 	}
@@ -444,7 +425,7 @@ func TestJobsV2RunEventsEndpoint(t *testing.T) {
 
 	triggerReq := httptest.NewRequest(http.MethodPost, "/v2/jobs/"+job.ID+"/trigger", nil)
 	triggerRR := httptest.NewRecorder()
-	srv.handleJobV2ByID(triggerRR, triggerReq)
+	srv.jobsHTTP().JobByID(triggerRR, triggerReq)
 	if triggerRR.Code != http.StatusAccepted {
 		t.Fatalf("trigger status = %d, want 202 body=%s", triggerRR.Code, triggerRR.Body.String())
 	}
@@ -453,21 +434,14 @@ func TestJobsV2RunEventsEndpoint(t *testing.T) {
 		t.Fatalf("decode run: %v", err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	waitForServeCondition(t, 5*time.Second, func() bool {
 		current, err := mgr.GetRun(run.ID)
-		if err == nil && current.Status == jobsV2RunSucceeded {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for run success")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return err == nil && current.Status == jobsV2RunSucceeded
+	}, "run success")
 
 	eventsReq := httptest.NewRequest(http.MethodGet, "/v2/runs/"+run.ID+"/events", nil)
 	eventsRR := httptest.NewRecorder()
-	srv.handleRunV2ByID(eventsRR, eventsReq)
+	srv.jobsHTTP().RunByID(eventsRR, eventsReq)
 	if eventsRR.Code != http.StatusOK {
 		t.Fatalf("events status = %d, want 200 body=%s", eventsRR.Code, eventsRR.Body.String())
 	}
@@ -493,7 +467,7 @@ func TestJobsV2RunEventsEndpoint(t *testing.T) {
 }
 
 func TestJobsV2LLMProgressiveRunStoresEnvelopeAndProgressEvents(t *testing.T) {
-	mgr, err := newJobsV2Manager(":memory:", 1, func(ctx context.Context, cfg JobsV2LLMConfig, onEvent func(core.Event)) (serveJobsExecResult, error) {
+	mgr, err := newJobsV2Manager(":memory:", 1, func(ctx context.Context, cfg servejobs.LLMConfig, onEvent func(core.Event)) (servejobs.LLMExecResult, error) {
 		if cfg.AgentName != "planner" {
 			t.Fatalf("agent_name = %q, want %q", cfg.AgentName, "planner")
 		}
@@ -514,7 +488,7 @@ func TestJobsV2LLMProgressiveRunStoresEnvelopeAndProgressEvents(t *testing.T) {
 			ToolName:    "update_progress",
 			ToolSuccess: true,
 		})
-		return serveJobsExecResult{
+		return servejobs.LLMExecResult{
 			Progressive: &progressive.RunResult{
 				ExitReason: exitReasonNatural,
 				Finalized:  true,
@@ -552,18 +526,14 @@ func TestJobsV2LLMProgressiveRunStoresEnvelopeAndProgressEvents(t *testing.T) {
 		t.Fatalf("TriggerJob failed: %v", err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	waitForServeCondition(t, 5*time.Second, func() bool {
 		current, err := mgr.GetRun(run.ID)
 		if err == nil && current.Status == jobsV2RunSucceeded {
 			run = current
-			break
+			return true
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for progressive llm run")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return false
+	}, "progressive llm run")
 
 	// Response should be the human-readable output from progressiveOutputText.
 	// With no FinalResponse or FallbackText, it falls back to JSON-marshaled progress state.
@@ -599,8 +569,8 @@ func TestJobsV2LLMProgressiveRunStoresEnvelopeAndProgressEvents(t *testing.T) {
 }
 
 func TestJobsV2_ProgressiveLLM_FinalResponseProse(t *testing.T) {
-	mgr, err := newJobsV2Manager(":memory:", 1, func(ctx context.Context, cfg JobsV2LLMConfig, onEvent func(core.Event)) (serveJobsExecResult, error) {
-		return serveJobsExecResult{
+	mgr, err := newJobsV2Manager(":memory:", 1, func(ctx context.Context, cfg servejobs.LLMConfig, onEvent func(core.Event)) (servejobs.LLMExecResult, error) {
+		return servejobs.LLMExecResult{
 			Progressive: &progressive.RunResult{
 				ExitReason:    exitReasonTimeout,
 				Finalized:     true,
@@ -639,56 +609,19 @@ func TestJobsV2_ProgressiveLLM_FinalResponseProse(t *testing.T) {
 		t.Fatalf("TriggerJob failed: %v", err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	waitForServeCondition(t, 5*time.Second, func() bool {
 		current, err := mgr.GetRun(run.ID)
 		if err == nil && current.Status == jobsV2RunTimedOut {
 			run = current
-			break
+			return true
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for progressive prose run")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return false
+	}, "progressive prose run")
 
 	// When FinalResponse is set, Response should be the prose, not JSON.
 	expected := "Here are the top 10 sci-fi audiobooks released in the past year."
 	if run.Response != expected {
 		t.Fatalf("Response = %q, want prose %q", run.Response, expected)
-	}
-}
-
-func TestJobsV2LLMRunnerAccumulatesStreamingDeltas(t *testing.T) {
-	runner := &jobsV2LLMRunner{exec: func(ctx context.Context, cfg JobsV2LLMConfig, onEvent func(core.Event)) (serveJobsExecResult, error) {
-		onEvent(core.Event{Type: core.EventReasoningDelta, Text: "thinking"})
-		onEvent(core.Event{Type: core.EventTextDelta, Text: "hel"})
-		onEvent(core.Event{Type: core.EventTextDelta, Text: "lo"})
-		onEvent(core.Event{Type: core.EventUsage, Use: &core.Usage{InputTokens: 3, OutputTokens: 5}})
-		return serveJobsExecResult{}, nil
-	}}
-	job := jobsV2Job{RunnerConfig: json.RawMessage(`{"agent_name":"test","instructions":"say hello","cwd":"."}`)}
-
-	var flushes []string
-	res, err := runner.Run(context.Background(), job, func(eventType, message string, data any) {
-		if eventType == "response_flush" {
-			flushes = append(flushes, message)
-		}
-	})
-	if err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
-	if res.Response != "hello" {
-		t.Fatalf("Response = %q, want %q", res.Response, "hello")
-	}
-	if res.Thinking != "thinking" {
-		t.Fatalf("Thinking = %q, want %q", res.Thinking, "thinking")
-	}
-	if len(flushes) != 1 || flushes[0] != "hello" {
-		t.Fatalf("response flushes = %#v, want [hello]", flushes)
-	}
-	if res.TurnCount != 1 || res.InputTokens != 3 || res.OutputTokens != 5 {
-		t.Fatalf("usage = turns:%d input:%d output:%d, want turns:1 input:3 output:5", res.TurnCount, res.InputTokens, res.OutputTokens)
 	}
 }
 
@@ -739,61 +672,5 @@ func TestJobsV2ManagerWrapperKeepsNilExecutorFailure(t *testing.T) {
 	}
 	if stored.Status != jobsV2RunFailed || stored.Error != "llm runner is not configured" {
 		t.Fatalf("stored run = status %q error %q, want failed nil-executor error", stored.Status, stored.Error)
-	}
-}
-
-// TestJobsV2LLMRunnerRequiresCwd asserts an llm job is rejected before execution
-// when cwd is missing, so a run never silently inherits the jobs server's working
-// directory. The executor must not be invoked.
-func TestJobsV2LLMRunnerRequiresCwd(t *testing.T) {
-	cases := []struct {
-		name   string
-		config string
-	}{
-		{name: "cwd omitted", config: `{"agent_name":"test","instructions":"hi"}`},
-		{name: "cwd blank", config: `{"agent_name":"test","instructions":"hi","cwd":"   "}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			called := false
-			runner := &jobsV2LLMRunner{exec: func(context.Context, JobsV2LLMConfig, func(core.Event)) (serveJobsExecResult, error) {
-				called = true
-				return serveJobsExecResult{}, nil
-			}}
-			job := jobsV2Job{RunnerConfig: json.RawMessage(tc.config)}
-			_, err := runner.Run(context.Background(), job, nil)
-			if err == nil || !strings.Contains(err.Error(), "cwd is required") {
-				t.Fatalf("Run err = %v, want it to mention cwd is required", err)
-			}
-			if called {
-				t.Fatal("executor was invoked despite missing cwd")
-			}
-		})
-	}
-}
-
-func BenchmarkJobsV2LLMRunnerTextDeltaAccumulation(b *testing.B) {
-	const deltas = 4096
-	const delta = "0123456789abcdef"
-	wantLen := deltas * len(delta)
-
-	runner := &jobsV2LLMRunner{exec: func(ctx context.Context, cfg JobsV2LLMConfig, onEvent func(core.Event)) (serveJobsExecResult, error) {
-		for i := 0; i < deltas; i++ {
-			onEvent(core.Event{Type: core.EventTextDelta, Text: delta})
-		}
-		return serveJobsExecResult{}, nil
-	}}
-	job := jobsV2Job{RunnerConfig: json.RawMessage(`{"agent_name":"bench","instructions":"bench","cwd":"."}`)}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		res, err := runner.Run(context.Background(), job, nil)
-		if err != nil {
-			b.Fatalf("Run failed: %v", err)
-		}
-		if len(res.Response) != wantLen {
-			b.Fatalf("response length = %d, want %d", len(res.Response), wantLen)
-		}
 	}
 }

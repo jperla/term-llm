@@ -100,7 +100,7 @@ func (p *TrustedRouterProvider) trustedRouterModelInfo(m trustedRouterModel, id 
 	}
 
 	inputPrice, outputPrice := -1.0, -1.0
-	if m.Pricing != nil {
+	if m.Pricing != nil && !m.Pricing.isVariableRange() {
 		inputPrice = roundPerMillionUSD(normalizeCompatModelPrice(m.Pricing.Prompt.Float64()))
 		outputPrice = roundPerMillionUSD(normalizeCompatModelPrice(m.Pricing.Completion.Float64()))
 	}
@@ -140,9 +140,26 @@ type trustedRouterModel struct {
 	OwnedBy       string                      `json:"owned_by,omitempty"`
 	ContextLength int                         `json:"context_length,omitempty"`
 	Architecture  *trustedRouterArchitecture  `json:"architecture,omitempty"`
-	Pricing       *oaiModelPricing            `json:"pricing,omitempty"`
+	Pricing       *trustedRouterModelPricing  `json:"pricing,omitempty"`
 	TopProvider   *trustedRouterTopProvider   `json:"top_provider,omitempty"`
 	TrustedRouter *trustedRouterModelMetadata `json:"trustedrouter,omitempty"`
+}
+
+type trustedRouterModelPricing struct {
+	Prompt        oaiFlexibleFloat `json:"prompt"`
+	Completion    oaiFlexibleFloat `json:"completion"`
+	PromptMax     oaiFlexibleFloat `json:"prompt_max,omitempty"`
+	CompletionMax oaiFlexibleFloat `json:"completion_max,omitempty"`
+}
+
+// isVariableRange returns true for routing pools whose catalog entry advertises
+// a price range (prompt_max > prompt or completion_max > completion), so
+// term-llm models does not display only the cheapest candidate price.
+func (p *trustedRouterModelPricing) isVariableRange() bool {
+	if p == nil {
+		return false
+	}
+	return p.PromptMax.Float64() > p.Prompt.Float64() || p.CompletionMax.Float64() > p.Completion.Float64()
 }
 
 type trustedRouterArchitecture struct {

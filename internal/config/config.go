@@ -131,6 +131,7 @@ type ProviderConfig struct {
 
 	Proxy                     *ProviderProxyConfig  `mapstructure:"proxy" yaml:"proxy,omitempty"`
 	ProxyBinding              string                `mapstructure:"-" yaml:"-"` // Runtime route or fail-closed transport gate.
+	proxyRouteMissing         bool                  `mapstructure:"-" yaml:"-"` // Bound to the fail-closed endpoint instead of an advertised route.
 	APIKey                    string                `mapstructure:"api_key"`
 	Model                     string                `mapstructure:"model"`
 	FastModel                 string                `mapstructure:"fast_model"`                  // Lightweight model for control-plane tasks
@@ -1017,69 +1018,6 @@ func Load() (*Config, error) {
 	// for a feature the caller is not using.
 
 	return cfg, nil
-}
-
-// loadUnresolved is Load without credential resolution.
-func loadUnresolved() (*Config, error) {
-	path, err := FindConfigFile()
-	if err != nil {
-		return nil, err
-	}
-	file, err := readFileSettings(path)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read config: %w", err)
-	}
-
-	var cfg Config
-	if err := decodeSettings(file.mergedSettings(), &cfg, path); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
-	}
-	applyProviderModelConfigs(&cfg, providerModelConfigsFromFile(file))
-	if err := validateProviderModels(&cfg); err != nil {
-		return nil, err
-	}
-	markReasoningConfigPresence(&cfg.Reasoning, file)
-	markProviderConfigPresence(&cfg, file)
-	if err := cfg.materializeProxy(file); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateCommit(); err != nil {
-		return nil, err
-	}
-	if err := cfg.Guardian.Classify.Validate(); err != nil {
-		return nil, err
-	}
-	if err := cfg.Tools.GrepRerank.Validate(); err != nil {
-		return nil, err
-	}
-	if err := cfg.Guardian.Fallback.Validate(cfg.Guardian.Backend); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateAsk(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateApprovalModes(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateToolDiscovery(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateProviderDiscovery(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateLifecycle(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateShare(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateLive(); err != nil {
-		return nil, err
-	}
-	if cfg.Providers == nil {
-		cfg.Providers = make(map[string]ProviderConfig)
-	}
-	return &cfg, cfg.initializeLinkedDevices()
 }
 
 func liveControlPlaneDecodeHook() mapstructure.DecodeHookFunc {

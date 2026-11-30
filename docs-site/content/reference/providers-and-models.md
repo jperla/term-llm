@@ -164,7 +164,7 @@ Use `term-llm config path` to locate configuration. Native OAuth uses [`credenti
 | `grok-bin` | `grok-bin` | oauth; install the Grok Build CLI and log in | grok-bin (upstream listing) |
 | `cursor-bin` | `cursor-bin` | oauth; `CURSOR_API_KEY`; run cursor-agent login or set CURSOR_API_KEY | cursor-bin (upstream listing) |
 | `agy-bin` | `agy-bin` | oauth; install agy and complete its login | agy-bin (upstream listing) |
-| `vibe-bin` | `vibe-bin` | oauth; install Mistral Vibe and sign in with vibe | curated (local catalog) |
+| `vibe-bin` | `vibe-bin` | oauth; install Mistral Vibe and sign in with vibe | vibe-bin (upstream listing) |
 | `ollama` | `ollama` | none; `OLLAMA_HOST`; set OLLAMA_HOST or add providers.ollama to config.yaml | ollama (upstream listing) |
 | `vllm` | `vllm` | none; add providers.vllm (base_url) to config.yaml | compatible (upstream listing) |
 | `bedrock` | `bedrock` | aws | curated (local catalog) |
@@ -187,7 +187,7 @@ Use `term-llm config path` to locate configuration. Native OAuth uses [`credenti
 | `nearai` | `NEARAI_API_KEY` | NEAR AI Cloud; check the service's privacy and TEE policies. |
 | `sambanova` | `SAMBANOVA_API_KEY` | SambaNova Cloud. |
 | `obscurify` | `OBSCURIFY_API_KEY` | Obscurify.ai; key from obscurify.ai/account. |
-| `trustedrouter` | `TRUSTEDROUTER_API_KEY` | TrustedRouter; attested Confidential Space gateway with ZDR/E2E presets and live model discovery. |
+| `trustedrouter` | `TRUSTEDROUTER_API_KEY` | TrustedRouter; check the service's privacy and TEE policies. |
 | `zen` | `ZEN_API_KEY` | Paid models only; the free tier is restricted to OpenCode. |
 | `opencode-go` | `OPENCODE_API_KEY` | OpenCode Go subscription key; distinct from Zen's API key. |
 | `ollama` | Running local Ollama server; no API key needed for local use | Native `/api/chat`; configure `base_url` or `OLLAMA_HOST`, without `/v1`. |
@@ -507,7 +507,7 @@ The provider uses `https://obscurify.ai/v1` and supports tool calls. `term-llm m
 
 ## TrustedRouter
 
-TrustedRouter is available as a built-in OpenAI-compatible provider with verifiable Google Confidential Space TEE attestation and privacy-aware routing presets:
+TrustedRouter is available as a built-in OpenAI-compatible provider (check the service's privacy and TEE policies):
 
 ```bash
 export TRUSTEDROUTER_API_KEY=your-key

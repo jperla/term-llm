@@ -41,13 +41,19 @@ Web response/conversation shares capture a point in time and are not persisted. 
 
 Use `/tree` in the TUI, or the per-turn branch actions in the Web UI, to continue from an earlier message without deleting the current conversation. Every path is stored as a normal resumable child session; the tree view can switch between all surviving alternatives.
 
+In the Web UI, the branch action on an assistant response keeps that turn; on one of your messages it keeps the message but not the reply, so the new path can redirect the same request. `/thread` starts an empty path and offers the same choices, with the whole conversation as the later context; text after `/thread` is sent as the first message once the path is ready.
+
 When starting a path, choose what it should retain from the later turns being left out:
 
 - **Start clean** copies only the conversation prefix through the selected branch point.
 - **Bring useful context** asks the current model for short, non-authoritative notes covering useful findings, attempts, test results, and files touched.
 - **Bring specific context…** adds your focus instructions to that same bounded note-generation policy.
 
-Path notes are inserted as internal developer context before the first new user turn and shown as an expandable/inspectable artifact. They do not count as user messages. Generation uses a one-turn ephemeral helper request with bounded input and output. In the TUI, the child path opens immediately and note creation appears as live transcript work; you can draft at once, and a message submitted before the notes finish is queued until they are inserted. If generation is cancelled or fails, the queued message is restored to the composer and the new path remains clean. The Web flow prepares the selected context as part of its branch request.
+Path notes are inserted as internal developer context before the first new user turn and shown as an expandable/inspectable artifact. They do not count as user messages. Generation uses a one-turn ephemeral helper request with bounded input and output. In the TUI, the child path opens immediately and note creation appears as live transcript work; you can draft at once, and a message submitted before the notes finish is queued until they are inserted. If generation is cancelled or fails, the queued message is restored to the composer and the new path remains clean.
+
+In the web UI, **Bring concise notes** and **Focused context** show a stepper with the source model and a draft preview when text is available. **Skip notes** cancels preparation and opens the new path without notes, unless they have already been saved. **Open now** opens the path while work continues; you can draft a message, but sending waits for the notes to finish or be skipped. Reloading the child path resumes progress display without restarting generation. If preparation fails, you can retry on the same path or continue without notes.
+
+The finished **Path notes** card identifies its source, shows what was read or changed, and starts expanded until the path continues. A fork divider marks where the path diverged; the header and sidebar identify the source even for clean forks.
 
 Conversation branching rewinds model context only. Filesystem changes, commands, network requests, and other tool side effects from the previous path are not undone.
 
@@ -159,7 +165,7 @@ Long sessions do not keep sending the entire transcript forever. When `auto_comp
 Compaction is intentionally non-destructive:
 
 1. The full original transcript remains in the SQLite session store for scrollback and auditability.
-2. term-llm asks the model for an internal continuation summary of the old context.
+2. term-llm asks the model for an internal continuation summary. Automatic compaction and manual `/compact` in a warm Web or terminal session can request the brief as one more turn with the conversation’s tools and settings, so the provider can reuse its prompt cache. If there is no matching live turn or the inline brief fails, manual compaction uses a separate summary request.
 3. It appends a compacted active-context block to the same session: a `[Context Compaction]` summary message followed by a recent raw tail of exact messages.
 4. The session records `compaction_seq` as the sequence number where active model context now begins, plus a `compaction_count`.
 5. Future model requests load only messages at or after that boundary, plus the configured system/instruction prompt when needed.
@@ -238,9 +244,9 @@ Use [Memory](/guides/memory/) when you want durable facts and behavioral insight
 
 ## Running, input-required, and terminal attention
 
-Serve web distinguishes three session states. A green pulsing circle means the conversation is running. A solid green circle while the run is active means the agent is blocked on an actionable interaction such as `ask_user`, shell/file approval, or workspace access. That input-required state is level-triggered: visiting or dismissing the prompt does not clear it; answering, denying, cancelling, or terminating the run does.
+Serve web distinguishes three session states. A pulsing grey dot means the conversation is running. A solid amber dot while the run is active means the agent is blocked on an actionable interaction such as `ask_user`, shell/file approval, or workspace access. That input-required state is level-triggered: visiting or dismissing the prompt does not clear it; answering, denying, cancelling, or terminating the run does.
 
-When a run completes or fails, or when recovery marks an abandoned run as orphaned, the circle becomes solid until someone demonstrably notices the outcome. A visible browser tab is not enough on its own: an occluded window or one on another monitor still counts as visible. The web UI acknowledges a completion only after its transcript has loaded through the run's final durable revision and, continuously for two seconds, the tab is visible and focused, no dialog, drawer, or viewer covers the transcript, the transcript is scrolled to its end, and the user interacted (key, click, wheel, touch, deliberate pointer movement, or focusing the window) no more than 60 seconds before the completion arrived or at any point since. A completion that finishes while you are away therefore stays unseen until you return and interact. Sending a follow-up in the conversation acknowledges it immediately. The session menu offers **Mark as unread** and **Mark as seen**, and the Hub review inbox has a per-item **Mark seen** button. A cancelled run receives the terminal marker only when it produced durable output.
+When a run completes or fails, or when recovery marks an abandoned run as orphaned, a solid blue dot remains until someone demonstrably notices the outcome. A visible browser tab is not enough on its own: an occluded window or one on another monitor still counts as visible. The web UI acknowledges a completion only after its transcript has loaded through the run's final durable revision and, continuously for two seconds, the tab is visible and focused, no dialog, drawer, or viewer covers the transcript, the transcript is scrolled to its end, and the user interacted (key, click, wheel, touch, deliberate pointer movement, or focusing the window) no more than 60 seconds before the completion arrived or at any point since. A completion that finishes while you are away therefore stays unseen until you return and interact. Sending a follow-up in the conversation acknowledges it immediately. The session menu offers **Mark as unread** and **Mark as seen**, and the Hub review inbox has a per-item **Mark seen** button. A cancelled run receives the terminal marker only when it produced durable output.
 
 Input-required state is deliberately separate from terminal seen state. The response lifecycle stores a fenced, payload-free count and broad interaction kinds; prompt questions, paths, and choices remain in the live response recovery state. If the owning process disappears, lease expiry removes the actionable state and orphan recovery creates the normal terminal marker instead of resurrecting a prompt that can no longer be answered.
 

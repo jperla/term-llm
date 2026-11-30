@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/term-llm/term-llm/internal/agents"
@@ -292,7 +291,7 @@ func Run(ctx context.Context, args []string, opts Options, deps Dependencies) er
 	if selectedInputs == nil {
 		settings.SystemPrompt = appserve.InjectSkillsMetadata(settings.SystemPrompt, skillsSetup)
 	}
-	preparedConversation, err := prepareAskConversation(ctx, askSelected, provider, agent, store, sess, sessionID, resuming, settings, inputTicket, baseInputPrompt, preparedInput.Message, resolvedApproval.Mode)
+	preparedConversation, err := prepareAskConversation(ctx, askSelected, provider, agent, store, sess, sessionID, resuming, settings, inputTicket, baseInputPrompt, preparedInput.Message, resolvedApproval.Mode, session.SessionOrigin(opts.SessionOrigin))
 	if err != nil {
 		return err
 	}
@@ -305,10 +304,7 @@ func Run(ctx context.Context, args []string, opts Options, deps Dependencies) er
 	grantAskResumedUploadedFileReads(ctx, store, sess, resuming, toolMgr, messages)
 
 	debugMode := opts.Debug
-	if sess != nil {
-		sessionID = sess.ID
-	}
-	req := buildAskRequest(opts, cfg, settings, sessionID, messages, engine, toolMgr, mcpManager, outputTool, debugMode, opts.DebugRaw)
+	req := buildAskRequest(opts, cfg, settings, sessionID, sess, messages, engine, toolMgr, mcpManager, outputTool, debugMode, opts.DebugRaw)
 
 	// Check if we're in a TTY and can use terminal markdown rendering
 	if opts.Porcelain {
@@ -337,16 +333,6 @@ func Run(ctx context.Context, args []string, opts Options, deps Dependencies) er
 			}
 			adapter.EmitGuardian(ctx, event)
 		}
-	}
-
-	var outputToolMessagesMu sync.Mutex
-	outputToolMessages := append([]core.Message{}, messages...)
-	outputToolFinalizationReq := func() core.Request {
-		out := req
-		outputToolMessagesMu.Lock()
-		out.Messages = append([]core.Message{}, outputToolMessages...)
-		outputToolMessagesMu.Unlock()
-		return out
 	}
 
 	// Set up text collection for output capture (output_tool finalization,
@@ -381,14 +367,20 @@ func Run(ctx context.Context, args []string, opts Options, deps Dependencies) er
 	// An Ask override does not relabel the saved session. Never attach the
 	// override's reported window to the original provider/model on disk.
 	keepReportedWindow := !resuming || (savedEstimate.Provider == askSelected.Provider && savedEstimate.Model == askSelected.Model)
-	persistenceCallbacks := PrepareAskPersistenceCallbacks(
+	persistenceCallbacks, err := PrepareAskPersistenceCallbacks(
 		ctx, cfg, store, &sess, engine, &turnStartTime, instructions, historyHasSystem,
 		resuming, keepReportedWindow, messages, conversationStartedAt, preparedInput.Message, question, CompactionHooks{Record: compactionUsages.add},
 	)
-	if persistenceCallbacks.Persistence != nil && persistenceCallbacks.Persistence.InitialUserPersisted {
-		keepStagedInput = true
+	if err != nil {
+		return err
 	}
-	persistenceCallbacks.WrapOutputTool(outputTool != nil, &outputToolMessages, &outputToolMessagesMu)
+	// The stored user row references staged input, so it must outlive this run.
+	keepStagedInput = persistenceCallbacks.Persistence != nil
+	var outputContext *outputToolContext
+	if outputTool != nil {
+		outputContext = newOutputToolContext(req)
+		persistenceCallbacks.WrapOutputTool(outputContext)
+	}
 	askPersistence := persistenceCallbacks.Persistence
 	responseCompletedCallback := persistenceCallbacks.ResponseCompleted
 	turnCompletedCallback := persistenceCallbacks.TurnCompleted
@@ -464,7 +456,8 @@ func Run(ctx context.Context, args []string, opts Options, deps Dependencies) er
 		Messages:                  messages,
 		Engine:                    engine,
 		ProviderInstance:          provider,
-		SessionID:                 sessionID,
+		SessionID:                 req.SessionID,
+		CacheRoutingID:            req.CacheRoutingID,
 		DeferSession:              true,
 		DisableRuntimePersistence: true,
 		Provider:                  opts.Provider,
@@ -516,7 +509,7 @@ func Run(ctx context.Context, args []string, opts Options, deps Dependencies) er
 		var captureOutput func(string) error
 		if outputTool != nil {
 			captureOutput = func(text string) error {
-				return EnsureOutputToolCaptured(ctx, provider, engine.Tools(), outputToolFinalizationReq(), outputTool, text)
+				return EnsureOutputToolCaptured(ctx, provider, engine.Tools(), outputContext.request(), outputTool, text)
 			}
 		}
 		execution, executionErr := (&askProgressiveExecution{
@@ -559,7 +552,7 @@ func Run(ctx context.Context, args []string, opts Options, deps Dependencies) er
 	}
 
 	return (&askFinalization{
-		ctx: ctx, stderr: deps.Stderr, collector: collector, outputTool: outputTool, outputRequest: outputToolFinalizationReq,
+		ctx: ctx, stderr: deps.Stderr, collector: collector, outputTool: outputTool, outputRequest: outputContext.request,
 		progressive: opts.Progressive, progressiveResult: progressiveResult, provider: provider, engine: engine,
 		store: store, session: sess, agent: agent, json: opts.JSON, jsonEmit: jsonEmit, stats: stats,
 		jsonTotalTokens: jsonTotalTokens, jsonFinalPending: jsonFinalPending, compactionUsages: &compactionUsages,

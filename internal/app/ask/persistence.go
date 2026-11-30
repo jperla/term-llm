@@ -15,41 +15,43 @@ import (
 	"github.com/term-llm/term-llm/internal/llm/core"
 	"github.com/term-llm/term-llm/internal/llm/engine"
 	"github.com/term-llm/term-llm/internal/session"
+	transcriptstore "github.com/term-llm/term-llm/internal/session/transcript"
 	"github.com/term-llm/term-llm/internal/terminaltext"
 	"github.com/term-llm/term-llm/internal/tools"
 )
 
-func initializeAskPersistence(ctx context.Context, cfg *config.Config, store session.Store, sess *session.Session, instructions string, historyHasSystem, resuming bool, messages []core.Message, conversationStartedAt time.Time, userMessage core.Message, question string) *AssistantPersistence {
+// initializeAskPersistence stores the turn's opening rows before the provider is
+// called; a turn whose input is not stored must not run.
+func initializeAskPersistence(ctx context.Context, cfg *config.Config, store session.Store, sess *session.Session, instructions string, historyHasSystem, resuming bool, messages []core.Message, conversationStartedAt time.Time, userMessage core.Message, question string) (*AssistantPersistence, error) {
 	if store == nil || sess == nil {
-		return nil
+		return nil, nil
 	}
 	reasoningCfg := config.DefaultReasoningConfig()
 	if cfg != nil {
 		reasoningCfg = cfg.ResolveReasoning("ask")
 	}
-	persistence := &AssistantPersistence{store: store, sess: sess, reasoningCfg: reasoningCfg}
+	var opening []*session.Message
 	if instructions != "" && !historyHasSystem {
-		message := &session.Message{SessionID: sess.ID, Role: core.RoleSystem, Parts: []core.Part{{Type: core.PartText, Text: instructions}}, TextContent: instructions, CreatedAt: time.Now(), Sequence: -1}
-		_ = store.AddMessage(ctx, sess.ID, message)
+		opening = append(opening, &session.Message{SessionID: sess.ID, Role: core.RoleSystem, Parts: []core.Part{{Type: core.PartText, Text: instructions}}, TextContent: instructions, CreatedAt: time.Now(), Sequence: -1})
 	}
-	if !resuming {
-		if start, ok := llm.ConversationStartFrom(messages); ok {
-			persisted := session.NewMessage(sess.ID, start, -1)
-			persisted.CreatedAt = conversationStartedAt
-			_ = store.AddMessage(ctx, sess.ID, persisted)
-		}
+	if start, ok := llm.ConversationStartFrom(messages); ok && !resuming {
+		persisted := session.NewMessage(sess.ID, start, -1)
+		persisted.CreatedAt = conversationStartedAt
+		opening = append(opening, persisted)
 	}
-	user := session.NewMessage(sess.ID, userMessage, -1)
-	if err := store.AddMessage(ctx, sess.ID, user); err == nil {
-		persistence.InitialUserPersisted = true
+	opening = append(opening, session.NewMessage(sess.ID, userMessage, -1))
+	if err := transcriptstore.AppendTurnInput(ctx, store, sess.ID, opening...); err != nil {
+		statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = store.UpdateStatus(statusCtx, sess.ID, session.StatusError)
+		return nil, err
 	}
-	_ = store.IncrementUserTurns(ctx, sess.ID)
 	sess.UserTurns++
 	if sess.Summary == "" {
 		sess.Summary = session.TruncateSummary(askInputSummary(question, userMessage))
 		_ = store.Update(ctx, sess)
 	}
-	return persistence
+	return &AssistantPersistence{store: store, sess: sess, reasoningCfg: reasoningCfg}, nil
 }
 
 func newAskResponseCompletedCallback(persistence *AssistantPersistence, turnStart *time.Time) engine.ResponseCompletedCallback {
@@ -112,30 +114,6 @@ func newAskSyntheticUserCallback(store session.Store, sess **session.Session, tu
 	}
 }
 
-func wrapAskOutputCallbacks(response engine.ResponseCompletedCallback, turn engine.TurnCompletedCallback, messages *[]core.Message, mu *sync.Mutex) (engine.ResponseCompletedCallback, engine.TurnCompletedCallback) {
-	wrappedResponse := func(ctx context.Context, turnIndex int, message core.Message, metrics core.TurnMetrics) error {
-		if response != nil {
-			if err := response(ctx, turnIndex, message, metrics); err != nil {
-				return err
-			}
-		}
-		mu.Lock()
-		*messages = append(*messages, message)
-		mu.Unlock()
-		return nil
-	}
-	wrappedTurn := func(ctx context.Context, turnIndex int, turnMessages []core.Message, metrics core.TurnMetrics) error {
-		mu.Lock()
-		*messages = append(*messages, turnMessages...)
-		mu.Unlock()
-		if turn != nil {
-			return turn(ctx, turnIndex, turnMessages, metrics)
-		}
-		return nil
-	}
-	return wrappedResponse, wrappedTurn
-}
-
 func newAskAssistantSnapshotCallback(persistence *AssistantPersistence, turnStart *time.Time) engine.AssistantSnapshotCallback {
 	if persistence == nil {
 		return nil
@@ -150,7 +128,7 @@ func newAskCompactionCallback(store session.Store, sess **session.Session, hooks
 		if hooks.Record != nil {
 			hooks.Record(result)
 		}
-		if store == nil || *sess == nil {
+		if *sess == nil {
 			return nil
 		}
 		_, _, refreshed, err := session.ApplyCompaction(ctx, store, *sess, nil, result)
@@ -168,14 +146,11 @@ func newAskCompactionCallback(store session.Store, sess **session.Session, hooks
 	}
 }
 
-func (p *PersistenceCallbacks) WrapOutputTool(enabled bool, messages *[]core.Message, mu *sync.Mutex) {
-	if enabled {
-		p.ResponseCompleted, p.TurnCompleted = wrapAskOutputCallbacks(p.ResponseCompleted, p.TurnCompleted, messages, mu)
+func PrepareAskPersistenceCallbacks(ctx context.Context, cfg *config.Config, store session.Store, sess **session.Session, engine *engine.Engine, turnStart *time.Time, instructions string, historyHasSystem, resuming, keepReportedWindow bool, messages []core.Message, conversationStartedAt time.Time, userMessage core.Message, question string, compactionHooks CompactionHooks) (PersistenceCallbacks, error) {
+	persistence, err := initializeAskPersistence(ctx, cfg, store, *sess, instructions, historyHasSystem, resuming, messages, conversationStartedAt, userMessage, question)
+	if err != nil {
+		return PersistenceCallbacks{}, err
 	}
-}
-
-func PrepareAskPersistenceCallbacks(ctx context.Context, cfg *config.Config, store session.Store, sess **session.Session, engine *engine.Engine, turnStart *time.Time, instructions string, historyHasSystem, resuming, keepReportedWindow bool, messages []core.Message, conversationStartedAt time.Time, userMessage core.Message, question string, compactionHooks CompactionHooks) PersistenceCallbacks {
-	persistence := initializeAskPersistence(ctx, cfg, store, *sess, instructions, historyHasSystem, resuming, messages, conversationStartedAt, userMessage, question)
 	return PersistenceCallbacks{
 		Persistence:       persistence,
 		ResponseCompleted: newAskResponseCompletedCallback(persistence, turnStart),
@@ -183,16 +158,15 @@ func PrepareAskPersistenceCallbacks(ctx context.Context, cfg *config.Config, sto
 		SyntheticUser:     newAskSyntheticUserCallback(store, sess, turnStart),
 		AssistantSnapshot: newAskAssistantSnapshotCallback(persistence, turnStart),
 		Compaction:        newAskCompactionCallback(store, sess, compactionHooks),
-	}
+	}, nil
 }
 
 type AssistantPersistence struct {
 	store session.Store
 	// Compaction may refresh the session object, but preserves its durable ID.
 	// Callbacks that update mutable session metadata follow the separate **Session.
-	sess                 *session.Session
-	reasoningCfg         config.ReasoningConfig
-	InitialUserPersisted bool
+	sess         *session.Session
+	reasoningCfg config.ReasoningConfig
 
 	mu                 sync.Mutex
 	pendingAssistantID int64

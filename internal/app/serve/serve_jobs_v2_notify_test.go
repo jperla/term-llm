@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	servejobs "github.com/term-llm/term-llm/internal/app/serve/jobs"
 	"github.com/term-llm/term-llm/internal/llm/core"
 	"github.com/term-llm/term-llm/internal/llm/engine"
 	"github.com/term-llm/term-llm/internal/llm/mockprovider"
@@ -43,7 +44,7 @@ func TestJobsV2CreateJobSanitizesNotifyOriginFromBody(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "203.0.113.10:54321"
 	rr := httptest.NewRecorder()
-	srv.handleJobsV2(rr, req)
+	srv.jobsHTTP().Jobs(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want 201 body=%s", rr.Code, rr.Body.String())
 	}
@@ -51,7 +52,7 @@ func TestJobsV2CreateJobSanitizesNotifyOriginFromBody(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode created job: %v", err)
 	}
-	var cfg JobsV2LLMConfig
+	var cfg servejobs.LLMConfig
 	if err := json.Unmarshal(created.RunnerConfig, &cfg); err != nil {
 		t.Fatalf("decode runner config: %v", err)
 	}
@@ -90,7 +91,7 @@ func TestJobsV2CreateJobInjectsLoopbackNotifyOriginHeaders(t *testing.T) {
 	req.Header.Set(tools.QueueAgentNotifySessionIDHeader, "sess-from-runtime")
 	req.RemoteAddr = "127.0.0.1:54321"
 	rr := httptest.NewRecorder()
-	srv.handleJobsV2(rr, req)
+	srv.jobsHTTP().Jobs(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want 201 body=%s", rr.Code, rr.Body.String())
 	}
@@ -98,7 +99,7 @@ func TestJobsV2CreateJobInjectsLoopbackNotifyOriginHeaders(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode created job: %v", err)
 	}
-	var cfg JobsV2LLMConfig
+	var cfg servejobs.LLMConfig
 	if err := json.Unmarshal(created.RunnerConfig, &cfg); err != nil {
 		t.Fatalf("decode runner config: %v", err)
 	}
@@ -134,7 +135,7 @@ func TestJobsV2CreateJobIgnoresNonLoopbackNotifyOriginHeaders(t *testing.T) {
 	req.Header.Set(tools.QueueAgentNotifySessionIDHeader, "attacker-session")
 	req.RemoteAddr = "203.0.113.10:54321"
 	rr := httptest.NewRecorder()
-	srv.handleJobsV2(rr, req)
+	srv.jobsHTTP().Jobs(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want 201 body=%s", rr.Code, rr.Body.String())
 	}
@@ -142,7 +143,7 @@ func TestJobsV2CreateJobIgnoresNonLoopbackNotifyOriginHeaders(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode created job: %v", err)
 	}
-	var cfg JobsV2LLMConfig
+	var cfg servejobs.LLMConfig
 	if err := json.Unmarshal(created.RunnerConfig, &cfg); err != nil {
 		t.Fatalf("decode runner config: %v", err)
 	}
@@ -174,12 +175,12 @@ func TestJobsV2NotifyWhenDoneAppendsWebNotificationToIdleSession(t *testing.T) {
 		return nil
 	})
 
-	runnerConfig, _ := json.Marshal(JobsV2LLMConfig{
+	runnerConfig, _ := json.Marshal(servejobs.LLMConfig{
 		AgentName:      "developer",
 		Instructions:   "do work",
 		Cwd:            "/tmp/work",
 		NotifyWhenDone: true,
-		NotifyOrigin:   &jobsV2NotifyOrigin{Origin: "web", SessionID: "sess-origin"},
+		NotifyOrigin:   &servejobs.NotifyOrigin{Origin: "web", SessionID: "sess-origin"},
 	})
 	job, err := mgr.CreateJob(jobsV2Job{
 		Name:          "notify-web",
@@ -328,9 +329,17 @@ func TestNotifyQueuedAgentWeb_ActiveRunOwnsNotificationExactlyOnce(t *testing.T)
 	if err := store.Create(context.Background(), &session.Session{ID: "sess-active", Origin: session.OriginWeb, Status: session.StatusActive}); err != nil {
 		t.Fatalf("Create session: %v", err)
 	}
-	provider := mockprovider.NewMockProvider("active").
-		AddTurn(mockprovider.MockTurn{Text: "working", Delay: 100 * time.Millisecond}).
+	mock := mockprovider.NewMockProvider("active").
+		AddTurn(mockprovider.MockTurn{Text: "working"}).
 		AddTextResponse("notification acknowledged")
+	provider := newGatedFirstTurnProvider(mock)
+	t.Cleanup(func() {
+		select {
+		case <-provider.release:
+		default:
+			close(provider.release)
+		}
+	})
 	engine := engine.NewEngine(provider, nil)
 	stream, err := engine.Stream(context.Background(), core.Request{
 		Messages: []core.Message{core.UserText("work")},
@@ -353,10 +362,16 @@ func TestNotifyQueuedAgentWeb_ActiveRunOwnsNotificationExactlyOnce(t *testing.T)
 		mgr.Close()
 	}()
 
+	select {
+	case <-provider.entered:
+	case <-time.After(time.Second):
+		t.Fatal("active run did not reach provider")
+	}
 	message := "Queued job job_123 (developer) succeeded: hello world"
 	if err := srv.notifyQueuedAgentWeb(context.Background(), "run-active", "sess-active", message); err != nil {
 		t.Fatalf("notifyQueuedAgentWeb: %v", err)
 	}
+	close(provider.release)
 	steeringEvents := 0
 	for {
 		event, recvErr := stream.Recv()

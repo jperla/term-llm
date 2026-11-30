@@ -57,6 +57,15 @@ Migration errors should identify the store, observed and supported versions, mig
 
 Unknown unversioned schemas fail closed with a structural description and recovery guidance, without user data. Full corruption checking belongs to `term-llm doctor` (see the [user-facing documentation](https://term-llm.com/guides/debugging/#check-the-install-with-term-llm-doctor) and [`internal/doctor/README.md`](../doctor/README.md) for contributor notes), which also compares each database against the schema its migrations produce on a fresh install, and must not be added to normal startup.
 
+- Session v75 renames the pre-release `sessions.prompt_cache_key` column to
+  `cache_routing_id` in place, keeping values; elsewhere it is a no-op. The
+  previous binary rejects v75 for writes; restore a backup to downgrade.
+
+- Session v74 adds `sessions.cache_routing_id` for the cache routing ID forks
+  inherit, with an empty default and no backfill. The previous binary rejects
+  v74 for writes; restore a backup to downgrade. Read-only opens of v73 treat
+  the ID as empty.
+
 - Session v73 indexes visible messages without rewriting transcripts. Newer binaries read older databases without the index; restore a backup to downgrade writers.
 
 - Session v72 records device-bound idempotency receipts for streamed linked tool
@@ -106,3 +115,17 @@ Unknown unversioned schemas fail closed with a structural description and recove
   Operator YAML is not rewritten. The v10 binary rejects the newer marker;
   stop older writers before upgrading and restore a protected v10 backup to
   downgrade.
+
+- Proxy v12 adds derived timeline rollups and invalidates them via triggers on
+  `money_history`. It leaves frozen request and money evidence unchanged. The
+  v11 binary rejects the newer marker for read-write use; stop earlier writers
+  before upgrading, and restore a protected v11 backup to downgrade.
+
+- Session v76 adds run checkpoints and credited session active time, with no
+  historical backfill. The v75 binary rejects the newer marker for writes;
+  stop older writers before upgrading, and restore a backup to downgrade.
+
+- Session v77 repairs pre-release v76 databases missing `sessions.turn_active_fence`.
+  It preserves existing fences and checkpoints; if the column was absent, older
+  turns have no known fence and start at zero. A v76 binary rejects v77 for writes;
+  restore a backup to downgrade.

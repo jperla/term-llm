@@ -1,4 +1,10 @@
-import type { ChartRange, ChartGroup, MoneyTimeline, TimelineScope } from './proxy-timeline';
+import type {
+  ChartRange,
+  ChartGroup,
+  MoneyTimeline,
+  TimelineDates,
+  TimelineScope,
+} from './proxy-timeline';
 import type {
   SerializedPublicKeyCredential,
   WebAuthnCreationWireOptions,
@@ -411,7 +417,48 @@ export interface ProxyObservedUsage {
     turns?: number;
   };
 }
+/** Passive HTTP settings, never billing inputs. Missing legacy metadata is unobserved. */
+export interface ProxyRequestMetadata {
+  state: 'observed' | 'not_observed' | 'unsupported' | 'truncated' | 'invalid';
+  protocol?: string;
+  model?: string;
+  reasoning_effort?: string;
+  reasoning_mode?: string;
+  reasoning_context?: string;
+  reasoning_summary?: string;
+  thinking_mode?: string;
+  thinking_budget?: number;
+  thinking_budget_mode?: 'dynamic';
+  output_limit?: number;
+  output_limit_mode?: 'unlimited' | 'context';
+  service_tier?: string;
+  temperature?: number;
+  top_p?: number;
+  stream?: boolean;
+  verbosity?: string;
+  tool_choice?: string;
+  parallel_tools?: boolean;
+  declared_tools?: number;
+  multi_agent?: boolean;
+  agent_limit?: number;
+  cache_mode?: string;
+  cache_ttl?: string;
+}
+/** Finite provider diagnostics, separate from usage/price and HTTP outcome. */
+export interface ProxyResponseMetadata {
+  state: 'observed' | 'partial';
+  status?: string;
+  finish?: string;
+  incomplete_reason?: string;
+  choices?: { index: number; reason: string }[];
+  cache_write_5m?: number;
+  cache_write_1h?: number;
+  web_search_requests?: number;
+  web_fetch_requests?: number;
+}
 export interface ProxyRequest {
+  request_meta?: ProxyRequestMetadata;
+  response_meta?: ProxyResponseMetadata;
   usage?: ProxyObservedUsage;
   money?: ProxyMoney;
   id: string;
@@ -513,6 +560,7 @@ export class ProxyAPIError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly retryAfter?: string,
   ) {
     super(message);
     this.name = 'ProxyAPIError';
@@ -593,6 +641,7 @@ export class ProxyClient {
         (await curatedError(response)) ??
           messages[response.status] ??
           `Proxy request failed (${response.status}).`,
+        response.status === 503 ? (response.headers.get('Retry-After') ?? undefined) : undefined,
       );
     }
     if (text) return (await response.text()) as T;
@@ -866,14 +915,21 @@ export class ProxyClient {
     group: ChartGroup = 'total',
     timezone?: string,
     scope?: TimelineScope,
+    dates?: TimelineDates,
+    signal?: AbortSignal,
   ): Promise<MoneyTimeline> {
     const params = new URLSearchParams({ range, group });
+    if (range === 'custom' && dates) {
+      params.set('from', dates.from);
+      params.set('to', dates.to);
+      if (dates.grain) params.set('grain', dates.grain);
+    }
     if (timezone) params.set('timezone', timezone);
     for (const group of ['client', 'provider', 'model'] as const) {
       const key = scope?.[group];
       if (key !== undefined) params.set(`scope_${group}`, key);
     }
-    return this.request(`timeline?${params.toString()}`);
+    return this.request(`timeline?${params.toString()}`, 'GET', undefined, false, true, signal);
   }
   summary(): Promise<MoneySummary> {
     return this.request('summary');

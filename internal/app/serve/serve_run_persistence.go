@@ -85,15 +85,6 @@ func (p *serveRunPersistence) snapshot() []core.Message {
 	return p.buildSnapshotLocked()
 }
 
-// writeSnapshotLocked persists a whole-run snapshot: an active-context
-// replacement, or a transcript reset for an explicit fresh-history run.
-func (p *serveRunPersistence) writeSnapshotLocked(ctx context.Context, snapshot []core.Message, initial bool) bool {
-	committed, published := p.rt.persistSnapshotWithInitialBoundaryResult(ctx, p.sessionID, snapshot, p.resetTranscript, initial)
-	if initial && committed {
-		p.initialAppendedIdx = len(p.initialMessages)
-	}
-	return committed && published
-}
 func (p *serveRunPersistence) appendOnlyCaughtUpLocked() bool {
 	return p.appendOnlyPersisted && p.initialPersisted && p.initialAppendedIdx >= len(p.initialMessages) && p.lastAppendedIdx >= len(p.produced) && !p.assistantSnapshotDirty && !p.assistantSnapshotNeedsReconcile
 }
@@ -103,7 +94,9 @@ func (p *serveRunPersistence) appendInitialLocked(ctx context.Context) bool {
 		return true
 	}
 	var result appendMessagesResult
-	if p.batchInitial {
+	// One batch commits every opening row or none, so a refused turn leaves no
+	// partial prefix behind.
+	if p.batchInitial || session.SupportsBatchTranscriptWriter(p.rt.store) {
 		result = p.rt.appendMessagesBatchDetailed(ctx, p.sessionID, p.initialMessages[p.initialAppendedIdx:], p.turnIndex)
 	} else {
 		result = p.rt.appendMessagesDetailed(ctx, p.sessionID, p.initialMessages[p.initialAppendedIdx:], p.turnIndex)
@@ -118,28 +111,43 @@ func (p *serveRunPersistence) appendInitialLocked(ctx context.Context) bool {
 	p.initialPersisted = true
 	return true
 }
-func (p *serveRunPersistence) persistInitial(ctx context.Context, replacingExisting bool) {
+
+// persistInitial commits the run's opening messages before provider dispatch.
+// It reports false only when that commit failed: the model must not answer a
+// turn whose input is not durable. Runs without a store, fresh-history
+// replacements and rush handoffs commit their input elsewhere.
+func (p *serveRunPersistence) persistInitial(ctx context.Context, replacingExisting bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.persisted || (p.replaceHistory && replacingExisting) {
-		return
+		return true
 	}
 	if p.appendOnlyPersisted {
-		p.appendInitialLocked(ctx)
-		return
+		return p.appendInitialLocked(ctx)
 	}
 	// Rush must commit the claimed inputs atomically with the handoff. A
 	// snapshot would write the messages without authorizing provider dispatch.
 	if rushFromContext(ctx) != nil {
-		return
+		return true
 	}
+	return p.writeInitialSnapshotLocked(ctx)
+}
+
+// writeInitialSnapshotLocked commits the history and input that precede the
+// run. It reports whether they are durable, even if the boundary is unpublished.
+func (p *serveRunPersistence) writeInitialSnapshotLocked(ctx context.Context) bool {
 	initial := make([]core.Message, 0, len(p.baseHistory)+len(p.inputMessages)+1)
 	if p.systemPromptInjected {
 		initial = append(initial, core.SystemText(p.rt.systemPrompt))
 	}
 	initial = append(initial, p.baseHistory...)
 	initial = append(initial, p.inputMessages...)
-	p.initialPersisted = p.writeSnapshotLocked(ctx, initial, true)
+	committed, published := p.rt.persistSnapshotWithInitialBoundaryResult(ctx, p.sessionID, initial, p.resetTranscript, true)
+	if committed {
+		p.initialAppendedIdx = len(p.initialMessages)
+	}
+	p.initialPersisted = committed && published
+	return committed
 }
 func (p *serveRunPersistence) updateStateAndAppendLocked(ctx context.Context) {
 	if p.stateful {
@@ -167,13 +175,7 @@ func (p *serveRunPersistence) updateStateAndAppendLocked(ctx context.Context) {
 			return
 		}
 		if !p.initialPersisted {
-			initial := make([]core.Message, 0, len(p.baseHistory)+len(p.inputMessages)+1)
-			if p.systemPromptInjected {
-				initial = append(initial, core.SystemText(p.rt.systemPrompt))
-			}
-			initial = append(initial, p.baseHistory...)
-			initial = append(initial, p.inputMessages...)
-			p.initialPersisted = p.writeSnapshotLocked(ctx, initial, true)
+			p.writeInitialSnapshotLocked(ctx)
 		}
 		if p.initialPersisted && p.lastAppendedIdx < len(p.produced) {
 			result := p.rt.appendMessagesDetailed(ctx, p.sessionID, p.produced[p.lastAppendedIdx:], p.turnIndex)
@@ -208,14 +210,7 @@ func (p *serveRunPersistence) upsertAssistantLocked(ctx context.Context, assista
 			return
 		}
 	} else if !p.initialPersisted {
-		initial := make([]core.Message, 0, len(p.baseHistory)+len(p.inputMessages)+1)
-		if p.systemPromptInjected {
-			initial = append(initial, core.SystemText(p.rt.systemPrompt))
-		}
-		initial = append(initial, p.baseHistory...)
-		initial = append(initial, p.inputMessages...)
-		p.initialPersisted = p.writeSnapshotLocked(ctx, initial, true)
-		if !p.initialPersisted {
+		if p.writeInitialSnapshotLocked(ctx); !p.initialPersisted {
 			p.persistPlatformInjectionLocked()
 			return
 		}
@@ -287,6 +282,20 @@ func (p *serveRunPersistence) recordCompactionStats(result *engine.CompactionRes
 	}
 }
 
+// Platform callbacks own persistence, but the runtime needs the durable
+// boundary identity and must retain the new cache routing ID even if the refresh fails.
+func (rt *serveRuntime) refreshPlatformCompactionMeta(ctx context.Context, routingID string) {
+	if rt.sessionMeta == nil {
+		return
+	}
+	if rt.store != nil && rt.sessionMeta.ID != "" {
+		if refreshed, err := rt.store.Get(ctx, rt.sessionMeta.ID); err == nil && refreshed != nil {
+			rt.sessionMeta = refreshed
+		}
+	}
+	rt.sessionMeta.CacheRoutingID = routingID
+}
+
 func (p *serveRunPersistence) applyCompaction(cbCtx context.Context, result *engine.CompactionResult) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -305,14 +314,7 @@ func (p *serveRunPersistence) applyCompaction(cbCtx context.Context, result *eng
 		if err := p.rt.compactionCB(cbCtx, result); err != nil {
 			return err
 		}
-		// Platform callbacks own persistence, but the response stream still
-		// needs the resulting durable boundary identity. Refresh the runtime
-		// snapshot after the callback has committed it.
-		if p.rt.store != nil && p.rt.sessionMeta != nil && p.rt.sessionMeta.ID != "" {
-			if refreshed, err := p.rt.store.Get(cbCtx, p.rt.sessionMeta.ID); err == nil && refreshed != nil {
-				p.rt.sessionMeta = refreshed
-			}
-		}
+		p.rt.refreshPlatformCompactionMeta(cbCtx, result.EnsureCacheRoutingID())
 	}
 	var compacted []core.Message
 	if handledByPlatform {

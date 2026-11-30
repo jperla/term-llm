@@ -6,6 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/term-llm/term-llm/internal/app/serve/branchnotes"
 )
 
 func TestHandleResponsesRejectsInvalidAdmissionRequests(t *testing.T) {
@@ -249,7 +252,7 @@ func TestHandleResponsesRejectsResolvedSessionAdmission(t *testing.T) {
 	t.Run("branch context preparation", func(t *testing.T) {
 		t.Parallel()
 		server := &serveServer{}
-		server.branchNotes.Store("busy-session", struct{}{})
+		server.branchNotes.Start("busy-session", &branchnotes.Job{})
 		request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hello"}`))
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set(requestSessionIDHeader, "busy-session")
@@ -307,13 +310,9 @@ func TestPrepareResolvedResponseAdmissionReleasesClaimOnWorkspaceRejection(t *te
 		t.Fatalf("response = %d %s", response.Code, response.Body.String())
 	}
 
-	manager.mu.Lock()
-	_, claimHeld := manager.idempotencyAdmissions[responseRunIdempotencyScope("scope", "key")]
-	manager.mu.Unlock()
-	if claimHeld {
-		t.Fatal("workspace rejection retained the idempotency admission claim")
-	}
-	retryRelease, err := manager.admitIdempotency(context.Background(), "scope", "key")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	retryRelease, err := manager.admitIdempotency(ctx, "scope", "key")
 	if err != nil {
 		t.Fatalf("reacquire released claim: %v", err)
 	}

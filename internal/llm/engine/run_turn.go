@@ -55,6 +55,7 @@ type providerTurnFrame struct {
 	syncToolsExecuted              bool
 	hasScriptObservation           bool
 	finishingToolExecuted          bool
+	briefToolCall                  bool
 	syncToolCalls                  []core.ToolCall
 	syncToolResults                []core.Message
 	syncTools                      *syncToolSupervisor
@@ -63,6 +64,9 @@ type providerTurnFrame struct {
 	scratchpadHasDiscardableOutput bool
 	scratchpadCommitted            bool
 	recoveryCompleted              bool
+
+	pendingUsage      core.Usage
+	checkpointedUsage core.Usage
 }
 
 type providerTurnSyncTools struct {
@@ -143,14 +147,12 @@ type providerTurnToolEvents struct {
 	flushScratchpad         func() error
 	fireSnapshot            func([]core.ToolCall)
 	buildPartialAssistant   func([]core.ToolCall) core.Message
+	usageCheckpoint         UsageCheckpointCallback
 }
 
-func (h *providerTurnToolEvents) handle(event core.Event, softCompaction bool) (bool, error) {
+func (h *providerTurnToolEvents) handle(event core.Event) (bool, error) {
 	if event.Type != core.EventToolCall {
 		return false, nil
-	}
-	if softCompaction {
-		return true, nil
 	}
 	if event.Tool == nil {
 		return false, nil
@@ -199,6 +201,7 @@ func (h *providerTurnToolEvents) handleSync(event core.Event) error {
 	pending := append(append([]core.ToolCall(nil), h.turn.syncToolCalls...), supervisor.pendingCalls()...)
 	pending = append(pending, *event.Tool)
 	h.fireSnapshot(pending)
+	h.turn.checkpointUsage(h.ctx, h.attempt, h.usageCheckpoint)
 	if err := h.send.Send(forward); err != nil {
 		return err
 	}
@@ -267,6 +270,7 @@ type engineRunTurnContext struct {
 	turnCallback             TurnCompletedCallback
 	responseCallback         ResponseCompletedCallback
 	snapshotCallback         AssistantSnapshotCallback
+	usageCheckpoint          UsageCheckpointCallback
 	compaction               *runCompactionController
 	recoveredToolWork        *bool
 	recoveredToolCallIDs     *map[string]bool
@@ -447,6 +451,7 @@ func (e *Engine) runProviderTurn(state *engineRunTurnContext, attempt int) (retu
 		engine: e, ctx: ctx, send: send, run: run, turn: turn, syncTools: syncTools,
 		planner: planner, runID: runID, attempt: attempt, preserveInlineToolOrder: preserveInlineToolOrder,
 		flushScratchpad: flushScratchpad, fireSnapshot: fireSnapshot, buildPartialAssistant: buildPartialAssistant,
+		usageCheckpoint: state.usageCheckpoint,
 	}
 	for {
 		if chaosErr := e.consumeChaosFailure(); chaosErr != nil {
@@ -479,12 +484,23 @@ func (e *Engine) runProviderTurn(state *engineRunTurnContext, attempt int) (retu
 			turn.reasoningKind = ""
 			turn.providerReplayParts = nil
 			turn.turnMetrics = core.TurnMetrics{}
+			turn.pendingUsage, turn.checkpointedUsage = core.Usage{}, core.Usage{}
 			if compaction.softActive {
 				compaction.softUsage = core.Usage{}
+				turn.briefToolCall = false
 				continue
 			}
 			if err := stageOrSendModelEvent(event); err != nil {
 				return err
+			}
+			continue
+		}
+		if compaction.softActive && isCompactionToolEvent(event) {
+			turn.briefToolCall = true
+			if event.ToolResponse != nil {
+				// Nothing will answer a synchronous call from a brief. Close the
+				// stream and settle the failed brief without waiting for EOF.
+				break
 			}
 			continue
 		}
@@ -503,9 +519,6 @@ func (e *Engine) runProviderTurn(state *engineRunTurnContext, attempt int) (retu
 			continue
 		}
 		if event.Type == core.EventDiscoveryCall && event.DiscoveryCall != nil {
-			if compaction.softActive {
-				return fmt.Errorf("provider emitted native tool discovery during internal compaction")
-			}
 			nativePlanner, ok := planner.(core.NativeToolDiscoveryPlanner)
 			if !ok || run.req.NativeToolDiscovery == nil {
 				return fmt.Errorf("provider emitted native tool discovery without active planner support")
@@ -531,15 +544,18 @@ func (e *Engine) runProviderTurn(state *engineRunTurnContext, attempt int) (retu
 			fireSnapshot(turn.toolCalls)
 			continue
 		}
+		if event.Type == core.EventUsageCheckpoint {
+			if event.Use != nil && !compaction.softActive && state.usageCheckpoint != nil {
+				turn.usageReported(ctx, attempt, state.usageCheckpoint, *event.Use)
+			}
+			continue
+		}
 		// Track usage metrics
 		if event.Type == core.EventUsage && event.Use != nil {
 			if compaction.softActive {
 				compaction.softUsage.Add(*event.Use)
 			} else {
-				turn.turnMetrics.InputTokens += event.Use.InputTokens
-				turn.turnMetrics.OutputTokens += event.Use.OutputTokens
-				turn.turnMetrics.CachedInputTokens += event.Use.CachedInputTokens
-				turn.turnMetrics.CacheWriteTokens += event.Use.CacheWriteTokens
+				turn.addUncheckpointedUsage(*event.Use)
 			}
 			// Update token tracking for compaction threshold and status line display.
 			// All providers normalise usage to additive input/cached/cache-write
@@ -594,7 +610,7 @@ func (e *Engine) runProviderTurn(state *engineRunTurnContext, attempt int) (retu
 			}
 			continue
 		}
-		if handled, err := toolEvents.handle(event, compaction.softActive); handled {
+		if handled, err := toolEvents.handle(event); handled {
 			if err != nil {
 				return err
 			}
@@ -647,7 +663,7 @@ func (e *Engine) runProviderTurn(state *engineRunTurnContext, attempt int) (retu
 		reasoningItemID: turn.reasoningItemID, reasoningEncryptedContent: turn.reasoningEncryptedContent,
 		reasoningKind: turn.reasoningKind, providerReplayParts: turn.providerReplayParts, inlineSyncParts: turn.inlineSyncParts,
 		turnMetrics: turn.turnMetrics, buildOrderedInlineAssistant: buildOrderedInlineAssistant,
-		finishingToolExecuted: turn.finishingToolExecuted, preserveInlineToolOrder: preserveInlineToolOrder,
+		finishingToolExecuted: turn.finishingToolExecuted, preserveInlineToolOrder: preserveInlineToolOrder, briefToolCall: turn.briefToolCall,
 		syncToolsExecuted: turn.syncToolsExecuted, inlineToolLoop: inlineToolLoop,
 		recoveredToolWork: run.recoveredToolWork, recoveryPriorErr: run.recoveryPriorErr, uncommittedPriorErr: run.uncommittedPriorErr,
 	}
