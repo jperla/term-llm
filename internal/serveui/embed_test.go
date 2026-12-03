@@ -254,6 +254,22 @@ func TestProductionBundleSizeBudgets(t *testing.T) {
 		// app.css measure 4.25/1.40 kB.
 		"dist/chunks/Lightbox.js":  {raw: 8_450, gzip: 3_350},
 		"dist/assets/Lightbox.css": {raw: 4_400, gzip: 1_450},
+		// Pinch math and image clipboard operations load with the viewer, never chat startup.
+		"dist/chunks/LightboxCopy.js":      {raw: 1_900, gzip: 960},
+		"dist/chunks/lightbox-geometry.js": {raw: 1_100, gzip: 650},
+		// Original video file actions are optional; keep the transport out of startup.
+		"dist/chunks/video-file-toolbar.js": {raw: 4_600, gzip: 2_200},
+		// Editing and snapshot PNG checks load on pencil intent; other raster
+		// formats are needed only if the user picks a screenshot.
+		"dist/chunks/frame-markup-session.js":  {raw: 29_000, gzip: 11_500},
+		"dist/assets/frame-markup-session.css": {raw: 7_000, gzip: 2_300},
+		"dist/chunks/screenshot-preflight.js":  {raw: 2_200, gzip: 1_200},
+		// Only Add to draft needs the PNG encoder and its bounded resampling loop.
+		"dist/chunks/encode-marked-frame.js": {raw: 1_150, gzip: 680},
+		// File-type glyphs and draft chips need not ship to text-only chats.
+		"dist/chunks/attachment-icons.js":  {raw: 2_400, gzip: 850},
+		"dist/chunks/DraftAttachments.js":  {raw: 2_000, gzip: 1_050},
+		"dist/assets/DraftAttachments.css": {raw: 1_900, gzip: 750},
 		// The /agents catalog measured 2.69/1.22 kB JS and 2.98/1.04 kB CSS.
 		"dist/chunks/AgentsModal.js":  {raw: 3_200, gzip: 1_450},
 		"dist/assets/AgentsModal.css": {raw: 3_500, gzip: 1_250},
@@ -268,8 +284,9 @@ func TestProductionBundleSizeBudgets(t *testing.T) {
 		"dist/chunks/MCPAddServer.js": {raw: 6_800, gzip: 2_900},
 		"dist/assets/MCPModal.css":    {raw: 12_500, gzip: 3_100},
 		// Attachment storage and transfer load only when a draft needs them.
-		"dist/chunks/draft-blobs.js":       {raw: 2_700, gzip: 1_050},
-		"dist/chunks/upload-attachment.js": {raw: 1_700, gzip: 900},
+		"dist/chunks/composer-attachment-files.js": {raw: 4_500, gzip: 2_000},
+		"dist/chunks/draft-blobs.js":               {raw: 2_700, gzip: 1_050},
+		"dist/chunks/upload-attachment.js":         {raw: 1_700, gzip: 900},
 		// The live panel's binding line, the transcript cross-fade that runs when a
 		// voice switch swaps the session in place, and the subagent breadcrumb /
 		// index / live-tail styling bring the sheet to ~178.1 kB. Same reasoning as
@@ -402,6 +419,8 @@ func TestLazyFeatureStylesStayOutOfAppCSS(t *testing.T) {
 func TestLightboxAssetsRemainLazy(t *testing.T) {
 	for _, asset := range []struct{ eager, lazy, marker string }{
 		{"dist/app.js", "dist/chunks/Lightbox.js", "lightbox-view-controls"},
+		{"dist/app.js", "dist/chunks/LightboxCopy.js", "Image copying unavailable"},
+		{"dist/app.js", "dist/chunks/video-file-toolbar.js", "Ready. Tap Share video again."},
 		{"dist/app.css", "dist/assets/Lightbox.css", ".lightbox-toolbar"},
 	} {
 		eager, err := testBuildAsset(asset.eager)

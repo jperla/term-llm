@@ -4,7 +4,11 @@ import type { LightboxProps } from './Lightbox';
 import { useStore } from '../app/context';
 import { Overlay } from './Overlay';
 
-const loadLightbox = () => import('./Lightbox');
+// Load viewer-only operations alongside the UI, before the first copy gesture.
+const loadLightbox = () =>
+  Promise.all([import('./Lightbox'), import('./lightbox-geometry'), import('./LightboxCopy')]).then(
+    ([viewer]) => viewer,
+  );
 
 // Mounted only while a preview is requested; Vite loads its JS and CSS together.
 export function LightboxLoader({ load = loadLightbox }: { load?: typeof loadLightbox } = {}) {

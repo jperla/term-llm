@@ -5,9 +5,10 @@ import {
   decorateRichContent,
   renderMarkdown,
   stableMarkdownBoundary,
-  rebaseRenderedAssetURLs,
+  decorateRenderedAssets,
 } from './markdown';
-import { audioMediaHTML, preserveAudioMediaCards } from './audio-media';
+import { audioMediaHTML } from './audio-media';
+import { publishMarkdown } from './markdown-publication';
 import { applyDocumentURLPolicy, markdownDocumentBlocks } from './markdown-document';
 import {
   analyzeStreamingMarkdown,
@@ -626,12 +627,12 @@ describe('trusted audio Markdown', () => {
       audioMediaHTML({ url, label: 'Second' }) +
       audioMediaHTML({ url: url.replace('.ogg', '.wav'), label: 'Third' });
     const newPlayers = [...prepared.querySelectorAll('audio')];
-    preserveAudioMediaCards(previous, prepared);
-    const players = [...prepared.querySelectorAll('audio')];
+    publishMarkdown(previous, prepared, true);
+    const players = [...previous.querySelectorAll('audio')];
     expect(players[0]).toBe(newPlayers[0]);
     expect(players[1]).toBe(oldPlayers[1]);
     expect(players[2]).toBe(newPlayers[2]);
-    expect(previous.querySelectorAll('audio')).toHaveLength(2);
+    expect(players).toHaveLength(3);
   });
 
   it('does not grant raw model HTML audio, source, autoplay or handlers permission', () => {
@@ -672,11 +673,17 @@ it('keeps a published video download separate from the video preview link after 
       name: 'my clip.mp4',
     }),
   );
-  rebaseRenderedAssetURLs(root, (value) => (value.startsWith('/ui/') ? `/node${value}` : value));
-  const download = root.querySelector('a[download]')!;
-  expect(download.textContent).toBe('Download video');
+  decorateRenderedAssets(root, (value) => (value.startsWith('/ui/') ? `/node${value}` : value));
+  const video = root.querySelector('video')!;
+  const actions = video.nextElementSibling!;
+  expect(actions).toHaveAttribute('role', 'group');
+  expect(actions).toHaveAttribute('aria-label', 'Video actions');
+  const download = actions.querySelector('a[download]')!;
+  expect(download).toHaveAccessibleName('Download video');
+  expect(download.textContent).toBe('');
   expect(download).toHaveAttribute('href', `/node${url}?download=my%20clip.mp4`);
   expect(download).not.toHaveClass('video-link');
+  expect(video.closest('a')).toBeNull();
   expect(download.parentElement?.closest('a')).toBeNull();
 });
 
@@ -685,11 +692,12 @@ it('rebases audio/video sources and downloads without giving Ogg audio a video-l
   root.innerHTML =
     '<span class="audio-media-card"><audio src="/media/a.ogg"></audio><a href="/media/a.ogg" download="a.ogg">Download audio</a></span><video src="/media/b.mp4"></video><a href="/media/b.mp4">Video</a>';
   const rebase = (value: string) => (value.startsWith('/hub/node/') ? value : `/hub/node${value}`);
-  rebaseRenderedAssetURLs(root, rebase);
-  rebaseRenderedAssetURLs(root, rebase);
+  decorateRenderedAssets(root, rebase);
+  decorateRenderedAssets(root, rebase);
   expect(root.querySelector('audio')).toHaveAttribute('src', '/hub/node/media/a.ogg');
   expect(root.querySelector('video')).toHaveAttribute('src', '/hub/node/media/b.mp4');
   expect(root.querySelector('.audio-media-card a')).not.toHaveClass('video-link');
+  expect(root.querySelectorAll('a.video-link [data-icon="play"]')).toHaveLength(1);
   expect(root.querySelector('a.video-link')).toHaveAttribute('href', '/hub/node/media/b.mp4');
 });
 
@@ -700,7 +708,7 @@ it.each(['ogg', 'webm', 'mp4'])(
     root.innerHTML = renderMarkdown(
       `[Recording](/media/0123456789abcdef0123456789abcdef.${extension})`,
     );
-    rebaseRenderedAssetURLs(root, (value) => value);
+    decorateRenderedAssets(root, (value) => value);
     expect(root.querySelector('a')?.classList.contains('video-link')).toBe(extension !== 'ogg');
   },
 );
@@ -737,7 +745,7 @@ it('does not reset audio sources when a rebasing pass is already current', () =>
   root.innerHTML = '<audio src="/hub/media/recording.wav"></audio>';
   const player = root.querySelector('audio')!;
   const src = vi.spyOn(player, 'src', 'set');
-  rebaseRenderedAssetURLs(root, (value) => value);
+  decorateRenderedAssets(root, (value) => value);
   expect(src).not.toHaveBeenCalled();
 });
 

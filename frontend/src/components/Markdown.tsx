@@ -1,7 +1,17 @@
+import { moveNode, preparedHTML, publishMarkdown } from '../domain/markdown-publication';
 import { iconHTML } from './Icon';
+import { StoreContext } from '../app/context';
+import type { AppStore } from '../stores/app-store';
+import { canMarkMedia, mediaMarkupButton, syncPreviewMarkup } from './transcript-media';
 import { copyText } from '../platform/clipboard';
-import { preserveAudioMediaCards } from '../domain/audio-media';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'preact/hooks';
 import {
   analyzeStreamingMarkdown,
   canStreamPlainTextTailIncremental,
@@ -18,7 +28,7 @@ import {
   decorateRichContent,
   needsHighlight,
   needsKatex,
-  rebaseRenderedAssetURLs,
+  decorateRenderedAssets,
   renderMarkdown,
   isVideoPreviewLink,
   type MarkdownMediaResolver,
@@ -30,21 +40,10 @@ interface MarkdownProps {
   streaming?: boolean;
   rebase?: (value: string) => string;
   resolveMedia?: MarkdownMediaResolver;
-  onMedia?: (source: string, type: 'image' | 'video') => void;
+  onMedia?: (source: string, type: 'image' | 'video', markableName?: string) => void;
   variant?: 'chat' | 'document' | 'user';
   renderedHTML?: string;
   documentPolicy?: (root: HTMLElement) => void;
-}
-
-// App-owned controls are inserted after markdown sanitization, so the sprite's
-// <use> is never passed through the untrusted-content sanitizer.
-function addVideoLinkIcons(root: HTMLElement): void {
-  root.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((anchor) => {
-    if (!isVideoPreviewLink(anchor)) return;
-    anchor.classList.add('video-link');
-    if (!anchor.querySelector('[data-icon="play"]'))
-      anchor.insertAdjacentHTML('beforeend', iconHTML('play'));
-  });
 }
 
 function addCodeCopyButtons(root: HTMLElement): void {
@@ -184,23 +183,20 @@ function prepareContent(
   root: HTMLElement,
   source: string,
   html: string,
-  finish: (prepared: HTMLElement) => void,
-  committed: () => void = () => {},
+  commit: (prepared: HTMLElement) => void,
+  decorate = true,
 ) {
-  const prepared = document.createElement('div');
-  prepared.innerHTML = html;
+  const prepared = preparedHTML(html);
   let live = true;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const publish = () => {
     if (!live) return;
     live = false;
     clearTimeout(deadline);
-    finish(prepared);
-    root.replaceChildren(...Array.from(prepared.childNodes));
+    commit(prepared);
     root.removeAttribute('aria-busy');
-    committed();
   };
-  if (needsHighlight(prepared) || needsKatex(source)) {
+  if (decorate && (needsHighlight(prepared) || needsKatex(source))) {
     root.setAttribute('aria-busy', 'true');
     if (!root.hasChildNodes()) root.textContent = 'Rendering…';
     // Optional chunks must never hold the actual content hostage. A slow
@@ -222,6 +218,36 @@ class AssistantStreamRenderer {
   private cancelStatic = () => {};
   private disconnectPreviews?: () => void;
   private revision = 0;
+  private markupStore: AppStore | null = null;
+
+  setMarkupStore(store: AppStore | null): void {
+    if (this.markupStore === store) return;
+    this.markupStore = store;
+    if (!this.finalized) return;
+    this.syncMarkupButtons(this.root);
+    syncPreviewMarkup(this.root, Boolean(store));
+  }
+
+  private syncMarkupButtons(root: HTMLElement): void {
+    for (const anchor of root.querySelectorAll<HTMLElement>('[data-frame-markup-reference]')) {
+      const actions = anchor.querySelector(':scope > .inline-video-actions') || anchor;
+      const button = actions.querySelector(':scope > .frame-markup-pencil');
+      if (!this.markupStore) {
+        button?.remove();
+        continue;
+      }
+      // A linked image keeps its link/gallery semantics; mark it in the viewer.
+      if (button || anchor.closest('a')) continue;
+      const source = anchor.querySelector<HTMLImageElement | HTMLVideoElement>(
+        ':scope > img, :scope > video',
+      );
+      const media = this.resolveMedia?.(anchor.dataset.frameMarkupReference || '');
+      if (!source || !media) continue;
+      const name =
+        media.name || source.getAttribute('alt') || source.getAttribute('aria-label') || 'Media';
+      actions.prepend(mediaMarkupButton(this.markupStore, { source, name, anchor }));
+    }
+  }
 
   cancelPending(): void {
     this.cancelStatic();
@@ -257,7 +283,11 @@ class AssistantStreamRenderer {
   setRebase(rebase?: (value: string) => string): void {
     if (this.rebase === rebase) return;
     this.rebase = rebase;
-    if (this.finalized && rebase) rebaseRenderedAssetURLs(this.root, rebase);
+    if (!this.finalized || this.root.querySelector('[data-frame-markup-reference] > video')) {
+      // Resolve from the original URL, not a previous callback's rebased path.
+      this.unsafe = true;
+      this.finalized = false;
+    } else if (rebase) decorateRenderedAssets(this.root, rebase);
   }
 
   setMediaResolver(resolveMedia?: MarkdownMediaResolver): void {
@@ -279,13 +309,9 @@ class AssistantStreamRenderer {
         .catch(() => {});
   }
 
-  private decorate(root: HTMLElement, source: string, copyCode: boolean): void {
-    if (this.rebase) rebaseRenderedAssetURLs(root, this.rebase);
-    addVideoLinkIcons(root);
-    if (copyCode) {
-      addCodeCopyButtons(root);
-      this.mountDocumentPreviews(root);
-    }
+  private decorate(root: HTMLElement, source: string): void {
+    addCodeCopyButtons(root);
+    this.mountDocumentPreviews(root);
     const revision = this.revision;
     void decorateRichContent(root, source, () => revision === this.revision);
   }
@@ -302,58 +328,44 @@ class AssistantStreamRenderer {
     this.root.style.removeProperty('white-space');
     this.committed = committed;
     this.tail = tail;
-    this.activeCode = null;
-    this.committedLength = 0;
-    this.tailSource = '';
-    this.tailPlain = false;
-    this.scanState = createStreamingState();
-    this.finalized = false;
+  }
+
+  private finishRegions(): void {
+    this.root.classList.remove('streaming-markdown', 'streaming-over-budget');
+    this.root.removeAttribute('data-streaming-fallback');
+    this.root.style.removeProperty('white-space');
+    this.committed = this.tail = this.activeCode = null;
   }
 
   private renderCanonical(source: string, decorate: boolean): void {
     this.cancelPending();
-    const committed = () => {
-      this.root.classList.remove('streaming-markdown', 'streaming-over-budget');
-      this.root.removeAttribute('data-streaming-fallback');
-      this.root.style.removeProperty('white-space');
-      this.committed = null;
-      this.tail = null;
-      this.activeCode = null;
-    };
     const html = renderMarkdown(source, this.resolveMedia, decorate ? 'chat' : 'streaming');
-    if (decorate) {
-      this.cancelStatic = prepareContent(
-        this.root,
-        source,
-        html,
-        (prepared) => {
-          if (this.rebase) rebaseRenderedAssetURLs(prepared, this.rebase);
-          if (this.fallback && !this.unsafe && source.startsWith(this.latestSource))
-            preserveAudioMediaCards(this.root, prepared);
-          addVideoLinkIcons(prepared);
-          addCodeCopyButtons(prepared);
-        },
-        () => {
-          committed();
+    this.cancelStatic = prepareContent(
+      this.root,
+      source,
+      html,
+      (prepared) => {
+        decorateRenderedAssets(prepared, this.rebase);
+        if (decorate) addCodeCopyButtons(prepared);
+        const keepAudio = this.fallback && !this.unsafe && source.startsWith(this.latestSource);
+        publishMarkdown(this.root, prepared, keepAudio);
+        this.finishRegions();
+        if (decorate) {
+          this.syncMarkupButtons(this.root);
           this.mountDocumentPreviews(this.root);
-        },
-      );
-    } else {
-      this.root.innerHTML = html;
-      addVideoLinkIcons(this.root);
-      committed();
-    }
+        }
+      },
+      decorate,
+    );
   }
 
   private appendCommittedMarkdown(source: string): void {
     if (!source || !this.committed) return;
-    const piece = document.createElement('div');
+    const piece = preparedHTML(renderMarkdown(source, this.resolveMedia, 'streaming'));
     piece.className = 'streaming-stable-piece';
-    piece.innerHTML = renderMarkdown(source, this.resolveMedia, 'streaming');
-    if (this.rebase) rebaseRenderedAssetURLs(piece, this.rebase);
-    if (this.tail) preserveAudioMediaCards(this.tail, piece);
-    this.committed.append(piece);
-    this.decorate(piece, source, true);
+    decorateRenderedAssets(piece, this.rebase);
+    publishMarkdown(this.tail!, piece, true, this.committed);
+    this.decorate(piece, source);
   }
 
   private renderTail(source: string): void {
@@ -373,12 +385,9 @@ class AssistantStreamRenderer {
     } else if (plain) {
       this.tail.replaceChildren(document.createTextNode(text));
     } else {
-      const prepared = document.createElement('div');
-      prepared.innerHTML = renderMarkdown(source, this.resolveMedia, 'streaming');
-      if (this.rebase) rebaseRenderedAssetURLs(prepared, this.rebase);
-      addVideoLinkIcons(prepared);
-      preserveAudioMediaCards(this.tail, prepared);
-      this.tail.replaceChildren(...Array.from(prepared.childNodes));
+      const prepared = preparedHTML(renderMarkdown(source, this.resolveMedia, 'streaming'));
+      decorateRenderedAssets(prepared, this.rebase);
+      publishMarkdown(this.tail, prepared, true);
     }
     this.tail.className = `streaming-tail${plain ? ' streaming-tail-plain' : ''}`;
     this.tail.style.whiteSpace = plain ? 'pre-wrap' : '';
@@ -413,7 +422,7 @@ class AssistantStreamRenderer {
     active.renderedThrough = contentEnd;
     if (inspection.closeStart === null || inspection.closeEnd === null) return true;
 
-    this.decorate(active.pre, source.slice(active.block.sourceStart, inspection.closeEnd), true);
+    this.decorate(active.pre, source.slice(active.block.sourceStart, inspection.closeEnd));
     this.committedLength = inspection.closeEnd;
     this.activeCode = null;
     this.renderIncremental(source, finalized);
@@ -470,19 +479,15 @@ class AssistantStreamRenderer {
     if (analysis.boundary > this.committedLength) {
       this.appendCommittedMarkdown(source.slice(this.committedLength, analysis.boundary));
       this.committedLength = analysis.boundary;
-      this.tail?.replaceChildren();
       this.tailSource = '';
     }
     this.renderTail(source.slice(this.committedLength));
   }
 
   update(source: string): void {
-    if (this.finalized || !this.committed || !this.tail) {
-      this.createRegions();
-      this.latestSource = '';
-      this.unsafe = false;
-      this.fallback = false;
-    }
+    if (this.finalized) this.unsafe = true;
+    this.finalized = false;
+    if (!this.unsafe && !this.committed) this.createRegions();
     if (!source.startsWith(this.latestSource)) this.unsafe = true;
     if (this.unsafe) this.renderCanonical(source, false);
     else if (this.fallback) this.renderPlainFallback(source);
@@ -493,23 +498,25 @@ class AssistantStreamRenderer {
   finalize(source: string): void {
     if (this.finalized && source === this.latestSource) return;
     if (!source.startsWith(this.latestSource)) this.unsafe = true;
-    if (!this.unsafe && !this.fallback && this.committed && this.tail)
+    if (
+      !this.unsafe &&
+      !this.fallback &&
+      this.committed &&
+      (this.activeCode || source !== this.latestSource)
+    )
       this.renderIncremental(source, true);
     if (this.unsafe || this.fallback || !this.committed || !this.tail) {
       this.renderCanonical(source, true);
     } else {
-      const fragment = document.createDocumentFragment();
-      for (const child of Array.from(this.committed.childNodes)) {
+      for (const child of [...this.committed.childNodes]) {
         if (child instanceof HTMLElement && child.classList.contains('streaming-stable-piece'))
-          fragment.append(...Array.from(child.childNodes));
-        else fragment.append(child);
+          for (const node of [...child.childNodes]) moveNode(this.root, node);
+        else moveNode(this.root, child);
       }
-      fragment.append(...Array.from(this.tail.childNodes));
-      this.root.replaceChildren(fragment);
-      this.root.classList.remove('streaming-markdown', 'streaming-over-budget');
-      this.root.style.removeProperty('white-space');
-      this.committed = null;
-      this.tail = null;
+      for (const node of [...this.tail.childNodes]) moveNode(this.root, node);
+      this.committed.remove();
+      this.tail.remove();
+      this.finishRegions();
       // Incremental finalization adopts the streaming nodes. Canonical finalization
       // instead publishes fresh, enabled launchers from prepareContent.
       this.root
@@ -517,7 +524,8 @@ class AssistantStreamRenderer {
         .forEach((button) => {
           button.disabled = false;
         });
-      this.decorate(this.root, source, true);
+      this.decorate(this.root, source);
+      this.syncMarkupButtons(this.root);
     }
     this.latestSource = source;
     this.finalized = true;
@@ -536,6 +544,9 @@ export function Markdown({
   documentPolicy,
 }: MarkdownProps) {
   const renderValue = useAdaptiveStreamingValue(value, variant === 'chat' && streaming);
+  const store = useContext(StoreContext);
+  const markupAllowed =
+    store && resolveMedia && variant === 'chat' && !streaming && canMarkMedia(store);
   const root = useRef<HTMLDivElement>(null);
   const renderer = useRef<AssistantStreamRenderer | null>(null);
   const copyTimers = useRef(new Map<HTMLButtonElement, number>());
@@ -551,17 +562,29 @@ export function Markdown({
         variant === 'user' ? renderMarkdown(renderValue, undefined, 'user') : renderedHTML || '',
         (prepared) => {
           documentPolicy?.(prepared);
-          addVideoLinkIcons(prepared);
+          decorateRenderedAssets(prepared);
           addCodeCopyButtons(prepared);
+          element.replaceChildren(...prepared.childNodes);
         },
       );
     }
     renderer.current ||= new AssistantStreamRenderer(element, rebase, resolveMedia);
+    renderer.current.setMarkupStore(markupAllowed ? store : null);
     renderer.current.setRebase(rebase);
     renderer.current.setMediaResolver(resolveMedia);
     if (streaming) renderer.current.update(renderValue);
     else renderer.current.finalize(renderValue);
-  }, [renderValue, streaming, rebase, resolveMedia, variant, renderedHTML, documentPolicy]);
+  }, [
+    renderValue,
+    streaming,
+    rebase,
+    resolveMedia,
+    variant,
+    renderedHTML,
+    documentPolicy,
+    store,
+    markupAllowed,
+  ]);
 
   useLayoutEffect(() => () => renderer.current?.cancelPending(), []);
 
@@ -613,6 +636,7 @@ export function Markdown({
         // opaque reference again; never take a preview URL from model markup.
         if (
           variant === 'chat' &&
+          !streaming &&
           target instanceof HTMLButtonElement &&
           target.matches('[data-media-reference]')
         ) {
@@ -625,7 +649,7 @@ export function Markdown({
           target.disabled = true;
           target.setAttribute('aria-busy', 'true');
           void loadDocumentPreview()
-            .then(({ openDocumentPreview }) => openDocumentPreview(target, media, automatic))
+            .then(({ openDocumentPreview }) => openDocumentPreview(target, media, automatic, store))
             .catch(() => {
               if (!target.isConnected) return;
               target.disabled = false;
@@ -657,7 +681,14 @@ export function Markdown({
         if (image && onMedia) {
           event.preventDefault();
           event.stopPropagation();
-          onMedia(image.currentSrc || image.src, 'image');
+          const src = image.currentSrc || image.src;
+          const reference =
+            variant === 'chat' && !streaming
+              ? image.parentElement?.dataset.frameMarkupReference
+              : undefined;
+          const media = reference ? resolveMedia?.(reference) : undefined;
+          if (media?.type === 'image') onMedia(src, 'image', media.name || image.alt);
+          else onMedia(src, 'image');
           return;
         }
         const link = target.closest('a');

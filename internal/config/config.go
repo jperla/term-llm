@@ -136,7 +136,7 @@ type ProviderConfig struct {
 	Model                     string                `mapstructure:"model"`
 	FastModel                 string                `mapstructure:"fast_model"`                  // Lightweight model for control-plane tasks
 	FastProvider              string                `mapstructure:"fast_provider"`               // Optional provider key override for FastModel
-	ServiceTier               string                `mapstructure:"service_tier"`                // Optional model service tier (e.g. "fast"/"priority" for ChatGPT)
+	ServiceTier               string                `mapstructure:"service_tier"`                // Optional service tier (e.g. "fast"/"priority" or "ultrafast" for ChatGPT)
 	AllowedModels             []string              `mapstructure:"allowed_models"`              // Enforced model allowlist; empty means unrestricted
 	Models                    []string              `mapstructure:"models"`                      // Available model names/aliases for autocomplete
 	ModelConfigs              []ProviderModelConfig `mapstructure:"-"`                           // Metadata for object entries in models
@@ -1649,6 +1649,7 @@ func (c *Config) GetActiveProviderConfig() *ProviderConfig {
 
 // needsLazyResolve checks if a value requires expensive resolution (1Password, files, commands, SRV)
 func needsLazyResolve(value string) bool {
+	value = strings.TrimSpace(value) // match ResolveValue before deciding whether resolution is safe
 	return strings.HasPrefix(value, "op://") ||
 		strings.HasPrefix(value, "srv://") ||
 		strings.HasPrefix(value, "file://") ||

@@ -16,6 +16,35 @@ import (
 	"github.com/term-llm/term-llm/internal/providerhttp"
 )
 
+func TestLyriaIsNotAChatModel(t *testing.T) {
+	for _, tc := range []struct {
+		configured, requested, hint string
+	}{
+		{"lyria-3.5", "", "music -p gemini:lyria-3.5"},
+		{"gemini-4-neon", "models/lyria-3-clip-preview", "music -p gemini:lyria-3-clip-preview"},
+		{"lyria-realtime-exp", "", "music --help"},
+	} {
+		t.Run(tc.configured+"/"+tc.requested, func(t *testing.T) {
+			p := NewWithOptions("test-key", tc.configured, Options{Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				t.Error("unexpected generation request for Lyria in chat")
+				return nil, io.EOF
+			})}})
+			if tc.requested == "" && p.Capabilities() != (core.Capabilities{}) {
+				t.Errorf("chat capabilities = %+v, want none", p.Capabilities())
+			}
+			s, err := p.Stream(context.Background(), core.Request{
+				Model: tc.requested, ReasoningEffort: "low", Messages: []core.Message{core.UserText("a country clip")},
+			})
+			if s != nil {
+				s.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.hint) {
+				t.Fatalf("Stream error = %v, want music guidance %q", err, tc.hint)
+			}
+		})
+	}
+}
+
 func TestMarkedLifecycleTurnSurvivesGemini(t *testing.T) {
 	messages := []core.Message{core.UserText("original task"), core.AssistantText("child running"), core.GoalSteeringText("Trusted internal lifecycle event for child-identity")}
 	_, contents := buildGeminiContents(messages)
@@ -293,7 +322,7 @@ func TestGeminiStreamRejectsTruncatedResponse(t *testing.T) {
 	}
 }
 
-func TestGeminiNativeProviderOmitsThinkingWithToolsAndBearerAuth(t *testing.T) {
+func TestGeminiNativeProviderOmitsImplicitThinkingWithToolsAndBearerAuth(t *testing.T) {
 	var gotBody []byte
 	var gotHeader http.Header
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -304,10 +333,9 @@ func TestGeminiNativeProviderOmitsThinkingWithToolsAndBearerAuth(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := New("test-key", "gemini-test")
+	provider := New("test-key", "gemini-3-flash-preview")
 	provider.baseURL = server.URL
 	provider.client = server.Client()
-	provider.thinkingLevel = geminiThinkingLevelHigh
 	stream, err := provider.Stream(context.Background(), core.Request{
 		Messages: []core.Message{core.UserText("hi")},
 		Tools:    []core.ToolSpec{{Name: "probe", Description: "probe", Schema: map[string]any{"type": "object", "properties": map[string]any{}}}},
@@ -325,8 +353,7 @@ func TestGeminiNativeProviderOmitsThinkingWithToolsAndBearerAuth(t *testing.T) {
 		}
 	}
 	_ = stream.Close()
-	// The OpenCode Go allowances (thinking alongside tools, bearer auth)
-	// must stay opt-in; the native provider keeps its zero-value defaults.
+	// Bare native tool requests leave the thinking level to the API.
 	if strings.Contains(string(gotBody), "thinkingConfig") {
 		t.Fatalf("native Gemini sent thinkingConfig with tools: %s", gotBody)
 	}
@@ -747,10 +774,10 @@ func TestWithRequestConfigDoesNotMutateReceiver(t *testing.T) {
 	base := NewWithOptions("k", "gemini-3-flash-preview", Options{AllowThinkingWithTools: true})
 	budget := int32(512)
 	clone := base.WithRequestConfig("other", "", &budget, nil)
-	if base.Model() != "gemini-3-flash-preview" || base.thinkingLevel == "" || base.thinkingBudget != nil {
+	if base.Model() != "gemini-3-flash-preview" || base.thinking.level == "" || base.thinking.budget != nil {
 		t.Fatalf("receiver mutated: %+v", base)
 	}
-	if clone.Model() != "other" || clone.thinkingLevel != "" || clone.thinkingBudget == nil || !clone.allowThinkingWithTools {
+	if clone.Model() != "other" || clone.thinking.level != "" || clone.thinking.budget == nil || !clone.allowThinkingWithTools {
 		t.Fatalf("clone = %+v", clone)
 	}
 }

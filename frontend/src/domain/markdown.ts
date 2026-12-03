@@ -5,13 +5,14 @@ import {
   type DocumentMediaKind,
 } from './published-media';
 import DOMPurify from 'dompurify';
-import { marked, Marked, Renderer } from 'marked';
+import { Marked, Renderer } from 'marked';
 import { findStableMarkdownBoundary, isInCodeBlockFast } from './markdown-streaming';
 
 import { escapeHTML, externalLink, markdownHooks, scrollableTable } from './markdown-hooks';
 import { audioMediaHTML } from './audio-media';
+import { iconHTML } from '../components/Icon';
 
-marked.use({ gfm: true, breaks: true, ...markdownHooks });
+const chatMarkdown = new Marked({ gfm: true, breaks: true, ...markdownHooks });
 
 // User prompts are Markdown, not HTML documents. Keep pasted tags visible and
 // turn images into explicit links so displaying history never fetches user media.
@@ -124,7 +125,15 @@ export function sanitizeMarkdownHTML(
       'button',
       ...(variant === 'chat' ? ['audio', 'source'] : []),
     ],
-    FORBID_ATTR: ['style', 'srcdoc', 'onerror', 'onload'],
+    FORBID_ATTR: [
+      'style',
+      'srcdoc',
+      'onerror',
+      'onload',
+      'data-frame-markup-reference',
+      'data-frame-markup-active',
+      'data-frame-markup-hidden',
+    ],
     ALLOW_UNKNOWN_PROTOCOLS: false,
   });
   if (!/<(?:ol|table)\b/i.test(sanitized)) return sanitized;
@@ -176,30 +185,33 @@ function mediaRenderer(
     const reference = token.href.slice(prefix.length).trim().toLowerCase();
     const media = /^[a-f0-9]{32}$/.test(reference) ? resolveMedia(reference) : undefined;
     const kind = media?.type;
-    const card = kind === 'audio' || isDocumentMedia(kind);
-    if (!media || (card && !trustedPublishedMediaURL(media.url, kind)))
+    const card = kind === 'audio' || isDocumentMedia(kind) ? kind : undefined;
+    const trusted = media && trustedPublishedMediaURL(media.url, card);
+    if (!media || (card && !trusted))
       return `<span class="media-reference-missing">[${escapeHTML(label)} unavailable]</span>`;
-    if (kind === 'image') return `<img src="${escapeHTML(media.url)}" alt="${escapeHTML(label)}">`;
-    let video = '';
-    if (kind === 'video') {
-      video = `<video src="${escapeHTML(media.url)}" controls playsinline preload="metadata" aria-label="${escapeHTML(label)}"></video>`;
-      if (!trustedPublishedMediaURL(media.url)) return video;
+    let content: string;
+    if (kind === 'image' || kind === 'video') {
+      const src = escapeHTML(media.url);
+      const escapedLabel = escapeHTML(label);
+      const video = kind === 'video';
+      const player = video
+        ? `<video src="${src}" controls playsinline preload="metadata" aria-label="${escapedLabel}"></video>`
+        : `<img src="${src}" alt="${escapedLabel}">`;
+      if (!trusted) return player;
+      // Upgrade only published video toolbars, before any copy/share gesture.
+      if (video) void import('../components/video-file-toolbar').catch(() => {});
+      const actions = video
+        ? `<video-file-toolbar class="inline-video-actions" role="group" aria-label="Video actions"><a class="icon-btn" href="${escapeHTML(publishedMediaDownloadURL(media.url, media.name || ''))}" download aria-label="Download video" title="Download video">${iconHTML('download')}</a></video-file-toolbar>`
+        : '';
+      content = `<span class="${video ? 'inline-video-media' : 'frame-markup-media'}" data-frame-markup-reference="${reference}">${player}${actions}</span>`;
+    } else if (kind === 'audio') {
+      content = audioMediaHTML({ ...media, label: token.text });
+    } else {
+      content = `<button type="button" class="btn"${streaming ? ' disabled' : ''}${kind !== 'html' ? ' data-auto-preview' : ''} data-media-reference="${reference}">Preview: ${escapeHTML(token.text.trim() || media.caption || media.name || 'Document')}</button>`;
     }
-    // The namespace is private to this render, never supplied by model HTML.
+    // Slot contents (including app-owned SVG icons) are restored after sanitization.
     const placeholder = `TERM_LLM_MEDIA_${crypto.getRandomValues(new Uint32Array(4)).join('-')}_TOKEN`;
-    mediaSlots.set(
-      placeholder,
-      kind === 'video'
-        ? `<span>${video} <a href="${escapeHTML(publishedMediaDownloadURL(media.url, media.name || ''))}" download>Download video</a></span>`
-        : kind === 'audio'
-          ? audioMediaHTML({
-              url: media.url,
-              name: media.name,
-              caption: media.caption,
-              label: token.text,
-            })
-          : `<button type="button" class="btn"${streaming ? ' disabled' : ''}${kind !== 'html' ? ' data-auto-preview' : ''} data-media-reference="${reference}">Preview: ${escapeHTML(token.text.trim() || media.caption || media.name || 'Document')}</button>`,
-    );
+    mediaSlots.set(placeholder, content);
     return `<span data-media-placeholder="${placeholder}"></span>`;
   };
   return renderer;
@@ -219,7 +231,7 @@ export function renderMarkdown(
           renderer: mediaRenderer(resolveMedia, mediaSlots, variant === 'streaming'),
         }
       : { async: false as const };
-  let rendered = (variant === 'user' ? userMarkdown : marked).parse(math.source, options) as string;
+  let rendered = (variant === 'user' ? userMarkdown : chatMarkdown).parse(math.source, options);
   rendered = rendered.replace(/TERM_LLM_MATH_(\d+)_TOKEN/g, (_match, index: string) =>
     escapeHTML(math.values[Number(index)] || ''),
   );
@@ -236,7 +248,7 @@ export function renderMarkdown(
     const template = document.createElement('template');
     template.innerHTML = card;
     const anchor = slot.closest('a');
-    if (anchor) {
+    if (anchor && !template.content.querySelector('[data-frame-markup-reference] > img')) {
       // Do not create nested anchors or let native controls activate the model link.
       // Keep multiple cards from the same link in their original occurrence order.
       const lastCard = template.content.lastChild!;
@@ -295,19 +307,7 @@ export async function decorateRichContent(
     needsKatex(source) ? (katexPromise ||= import('./rich-katex')).catch(() => null) : null,
   ]);
   if (!current()) return;
-  if (code) {
-    const { highlight } = code;
-    root.querySelectorAll<HTMLElement>('pre code').forEach((block) => {
-      if (block.dataset.highlighted) return;
-      const language = highlightLanguage(block);
-      // Never auto-detect unlabelled code or spend highlighting work on huge blocks.
-      if (!language || !highlight.getLanguage(language)) {
-        block.dataset.highlighted = 'yes';
-        return;
-      }
-      highlight.highlightElement(block);
-    });
-  }
+  code?.decorateCode(root, highlightLanguage);
   math?.decorateMath(root);
 }
 
@@ -318,20 +318,25 @@ export function isVideoPreviewLink(anchor: HTMLAnchorElement): boolean {
     /\.(?:mp4|webm|mov|ogv)(?:[?#].*)?$/i.test(anchor.href)
   );
 }
-export function rebaseRenderedAssetURLs(
+export function decorateRenderedAssets(
   root: HTMLElement,
-  rebase: (value: string) => string,
+  rebase?: (value: string) => string,
 ): void {
-  root
-    .querySelectorAll<HTMLImageElement | HTMLMediaElement>('img[src],audio[src],video[src]')
-    .forEach((asset) => {
-      const raw = asset.getAttribute('src') || asset.src;
-      const next = rebase(raw);
-      if (next !== raw) asset.src = next;
-    });
+  if (rebase)
+    root
+      .querySelectorAll<HTMLImageElement | HTMLMediaElement>('img[src],audio[src],video[src]')
+      .forEach((asset) => {
+        const raw = asset.getAttribute('src') || asset.src;
+        const next = rebase(raw);
+        if (next !== raw) asset.src = next;
+      });
   root.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((anchor) => {
     const raw = anchor.getAttribute('href') || '';
-    if (/^(?:\/|https?:)/i.test(raw)) anchor.href = rebase(raw);
-    if (isVideoPreviewLink(anchor)) anchor.classList.add('video-link');
+    if (rebase && /^(?:\/|https?:)/i.test(raw)) anchor.href = rebase(raw);
+    if (isVideoPreviewLink(anchor)) {
+      anchor.classList.add('video-link');
+      if (!anchor.querySelector('[data-icon="play"]'))
+        anchor.insertAdjacentHTML('beforeend', iconHTML('play'));
+    }
   });
 }

@@ -18,6 +18,11 @@ func InputFromUsage(in MoneyInput, observed usagetap.ObservedUsage) MoneyInput {
 	// Missing cache/output counts can be significant. Only a known zero may be
 	// used as zero; partially observed fresh input is a Messages lower bound.
 	switch observed.Protocol {
+	case usagetap.GeminiInteractions:
+		// Interactions counters describe usage, not a supported billable token
+		// split. A completed Lyria song is priced separately from this path.
+		in.UsageState = "unknown"
+		in.InputTokens, in.OutputTokens, in.CacheReadTokens, in.CacheWriteTokens = -1, -1, -1, -1
 	case usagetap.Messages, usagetap.Bedrock:
 		if u.Source == usagetap.Partial {
 			if in.InputTokens < 0 {
@@ -53,9 +58,9 @@ func InputFromUsage(in MoneyInput, observed usagetap.ObservedUsage) MoneyInput {
 				in.CacheReadTokens = 0
 			}
 		}
-		// These protocols report cache-write accounting inside input, not a separate
-		// Anthropic-style billable component. No extra cache-write charge is added.
-		in.CacheWriteTokens = 0
+		// Most Responses do not expose a separate write count. When one is
+		// reported, it is part of total input, just like cache reads.
+		in = splitResponsesCacheWrites(in, observed.Protocol, u.CacheWrite)
 		if observed.Protocol == usagetap.Gemini {
 			if u.Reasoning >= 0 && in.OutputTokens >= 0 && u.Reasoning <= 9223372036854775807-in.OutputTokens {
 				in.OutputTokens += u.Reasoning
@@ -69,6 +74,21 @@ func InputFromUsage(in MoneyInput, observed usagetap.ObservedUsage) MoneyInput {
 	}
 	if in.InputTokens < 0 || in.OutputTokens < 0 || in.CacheReadTokens < 0 || in.CacheWriteTokens < 0 {
 		in.UsageState = "unknown"
+	}
+	return in
+}
+
+func splitResponsesCacheWrites(in MoneyInput, protocol usagetap.Protocol, writes int64) MoneyInput {
+	in.CacheWriteTokens = 0
+	if protocol != usagetap.Responses || writes <= 0 {
+		return in
+	}
+	in.CacheWriteTokens = writes
+	if in.InputTokens < writes {
+		in.UsageState = "unknown"
+		in.InputTokens = -1
+	} else {
+		in.InputTokens -= writes
 	}
 	return in
 }

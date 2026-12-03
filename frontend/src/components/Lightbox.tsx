@@ -1,72 +1,51 @@
 import '../styles/features/lightbox.css';
-import type { RefObject } from 'preact';
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useStore } from '../app/context';
-import { copyImage } from '../platform/clipboard';
+import { CopyImage } from './LightboxCopy';
 import { overlayManager } from '../platform/overlay-manager';
-import { Icon } from './Icon';
+import { Icon, type IconName } from './Icon';
 import { trapOverlayFocus } from './Overlay';
-import { pauseTranscriptMedia } from './transcript-media';
+import {
+  INITIAL_VIEW,
+  MAX_ZOOM,
+  anchorGesture,
+  boundedView,
+  dragView,
+  pointerGeometry,
+  zoomView,
+  type Gesture,
+} from './lightbox-geometry';
+import { mountLightboxMarkup } from './lightbox-markup';
+import { canMarkMedia, isMarkableGalleryItem, pauseTranscriptMedia } from './transcript-media';
 
-const MIN_ZOOM = 1;
-const MAX_ZOOM = 32;
-const MIN_PINCH_SPAN = 16;
-const INITIAL_VIEW = { zoom: 1, pan: { x: 0, y: 0 } };
-const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
-
-function CopyImage({ image }: { image: RefObject<HTMLImageElement | null> }) {
-  const [state, setState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
-  const active = useRef(true);
-  const copying = useRef(false);
-  const timer = useRef<number | undefined>(undefined);
-  useLayoutEffect(
-    () => () => {
-      active.current = false;
-      clearTimeout(timer.current);
-    },
-    [],
-  );
-  const copy = async () => {
-    if (copying.current) return;
-    copying.current = true;
-    clearTimeout(timer.current);
-    setState('copying');
-    try {
-      await copyImage(image.current);
-      if (!active.current) return;
-      setState('copied');
-      timer.current = window.setTimeout(() => setState('idle'), 3000);
-    } catch {
-      if (active.current) setState('error');
-    } finally {
-      copying.current = false;
-    }
-  };
-  const copied = state === 'copied';
-  const pending = state === 'copying';
+function ViewerButton({
+  label,
+  icon,
+  text,
+  title,
+  onClick,
+  disabled,
+  className = '',
+}: {
+  label: string;
+  icon?: IconName;
+  text?: string;
+  title?: string;
+  onClick: (event: MouseEvent & { currentTarget: HTMLButtonElement }) => void;
+  disabled?: boolean;
+  className?: string;
+}) {
   return (
-    <>
-      <button
-        class={`lightbox-btn ${copied ? 'copied' : ''}`}
-        type="button"
-        aria-label="Copy image"
-        aria-disabled={pending || undefined}
-        title="Copy image"
-        onClick={() => void copy()}
-      >
-        {!pending && <Icon name={copied ? 'check' : 'copy'} />}
-      </button>
-      <div
-        class={`lightbox-copy-feedback ${copied ? 'copied' : ''}`}
-        role="status"
-        aria-atomic="true"
-      >
-        {pending ? 'Copying image…' : copied ? 'Image copied' : null}
-      </div>
-      <div class="lightbox-copy-feedback lightbox-copy-error" role="alert">
-        {state === 'error' ? 'Couldn’t copy image. Try again or use Download.' : null}
-      </div>
-    </>
+    <button
+      type="button"
+      class={`lightbox-btn ${className}`}
+      aria-label={label}
+      title={title}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      {icon ? <Icon class="glyph-icon" name={icon} /> : text}
+    </button>
   );
 }
 
@@ -78,6 +57,7 @@ export interface LightboxProps {
 export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
   const store = useStore();
   const media = store.lightbox.value;
+  const markupAllowed = canMarkMedia(store);
   const allItems = media?.items?.length
     ? media.items
     : media
@@ -112,19 +92,11 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
   const dialog = useRef<HTMLDivElement>(null);
   const token = useRef<symbol | null>(null);
   const fallbackOnRelease = useRef(false);
+  const editing = () =>
+    dialog.current?.querySelector('[data-frame-markup-active],.frame-markup-switch');
   const video = useRef<HTMLVideoElement>(null);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
-  const gesture = useRef<{
-    x: number;
-    y: number;
-    distance: number;
-    centerX: number;
-    centerY: number;
-    width: number;
-    height: number;
-    zoom: number;
-    pan: { x: number; y: number };
-  } | null>(null);
+  const gesture = useRef<Gesture | null>(null);
   const revoked = useRef(new Set<string>());
   const current = items[Math.max(0, Math.min(items.length - 1, index))];
   useLayoutEffect(() => {
@@ -217,15 +189,19 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
     setError('');
   };
   const navigate = (next: number) => {
-    if (next < 0 || next >= items.length || next === index) return;
+    if (editing() || next < 0 || next >= items.length || next === index) return;
     releaseVideo();
     setIndex(next);
     resetView();
     setRetryKey((value) => value + 1);
   };
-  const close = () => {
+  const close = (afterMarkup = false) => {
     releaseVideo();
-    fallbackOnRelease.current = true;
+    fallbackOnRelease.current = !afterMarkup;
+    if (afterMarkup && token.current) {
+      overlayManager.release(token.current, { restoreFocus: false });
+      token.current = null;
+    }
     store.lightbox.value = null;
     setRemoved({ media: null, keys: new Set() });
     setMaximized(false);
@@ -246,27 +222,13 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
     resetView();
     setRetryKey((value) => value + 1);
   };
-  const boundedView = (nextZoom: number, nextPan: typeof pan, width: number, height: number) => {
-    const limitX = (width * (nextZoom - 1)) / 2;
-    const limitY = (height * (nextZoom - 1)) / 2;
-    return {
-      zoom: nextZoom,
-      pan: {
-        x: clamp(nextPan.x, -limitX, limitX),
-        y: clamp(nextPan.y, -limitY, limitY),
-      },
-    };
-  };
   const changeZoom = (next: number, focus = { x: 0, y: 0 }, deferred = false) => {
-    const clamped = clamp(next, MIN_ZOOM, MAX_ZOOM);
-    const ratio = clamped / liveView.current.zoom;
+    if (editing()) return;
     updateView(
-      boundedView(
-        clamped,
-        {
-          x: liveView.current.pan.x * ratio + focus.x * (1 - ratio),
-          y: liveView.current.pan.y * ratio + focus.y * (1 - ratio),
-        },
+      zoomView(
+        liveView.current,
+        next,
+        focus,
         image.current?.offsetWidth || 0,
         image.current?.offsetHeight || 0,
       ),
@@ -274,30 +236,17 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
     );
     rebaseGesture();
   };
-  const pointerGeometry = () => {
-    const [first, second = first] = [...pointers.current.values()];
-    if (!first) return null;
-    return {
-      x: (first.x + second.x) / 2,
-      y: (first.y + second.y) / 2,
-      distance: Math.hypot(second.x - first.x, second.y - first.y),
-    };
-  };
   const rebaseGesture = () => {
-    const geometry = pointerGeometry();
     const rect = content.current?.getBoundingClientRect();
-    gesture.current =
-      geometry && rect
-        ? {
-            ...geometry,
-            ...liveView.current,
-            // The wrapper is not transformed, so this origin is stable even before a render.
-            centerX: rect.left + rect.width / 2,
-            centerY: rect.top + rect.height / 2,
-            width: image.current?.offsetWidth || 0,
-            height: image.current?.offsetHeight || 0,
-          }
-        : null;
+    gesture.current = rect
+      ? anchorGesture(
+          pointers.current.values(),
+          rect,
+          liveView.current,
+          image.current?.offsetWidth || 0,
+          image.current?.offsetHeight || 0,
+        )
+      : null;
   };
   const endPointer = (id: number) => {
     // pointerup is followed by lostpointercapture; only rebase once.
@@ -314,7 +263,23 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
       aria-modal="true"
       aria-label="Media preview"
       tabIndex={-1}
+      onClickCapture={(event) => {
+        if (event.target instanceof Element && event.target.closest('[inert]')) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
       onKeyDown={(event) => {
+        if (editing()) {
+          if (event.currentTarget.querySelector('.frame-markup-switch')) {
+            if (event.key.startsWith('Arrow')) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+            trapOverlayFocus(event);
+          }
+          return;
+        }
         if (event.key === 'Escape' && token.current && overlayManager.isTop(token.current)) {
           event.preventDefault();
           event.stopPropagation();
@@ -338,7 +303,7 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
         class="lightbox-backdrop"
         aria-label="Close media preview"
         onClick={() => {
-          if (token.current && overlayManager.isTop(token.current)) close();
+          if (!editing() && token.current && overlayManager.isTop(token.current)) close();
         }}
       />
       <div
@@ -346,7 +311,7 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
         class={`lightbox-content ${current.type === 'image' && !error ? 'lightbox-image-content' : ''}`}
         onDblClick={() => changeZoom(liveView.current.zoom > 1 ? 1 : 2)}
         onWheel={(event) => {
-          if (current.type !== 'image' || error || !event.deltaY) return;
+          if (editing() || current.type !== 'image' || error || !event.deltaY) return;
           event.preventDefault();
           event.stopPropagation();
           const rect = event.currentTarget.getBoundingClientRect();
@@ -362,7 +327,7 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
           );
         }}
         onPointerDown={(event) => {
-          if (current.type !== 'image' || error) return;
+          if (editing() || current.type !== 'image' || error) return;
           if (!image.current?.offsetWidth || !image.current.offsetHeight) return;
           if (event.pointerType !== 'touch' && event.button !== 0) return;
           if (pointers.current.size >= 2) return;
@@ -371,34 +336,12 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
           event.currentTarget.setPointerCapture?.(event.pointerId);
         }}
         onPointerMove={(event) => {
-          if (!pointers.current.has(event.pointerId)) return;
+          if (editing() || !pointers.current.has(event.pointerId)) return;
           pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
           const active = gesture.current;
-          const geometry = pointerGeometry();
+          const geometry = pointerGeometry(pointers.current.values());
           if (!active || !geometry) return;
-          const nextZoom = clamp(
-            pointers.current.size === 2
-              ? active.zoom *
-                  (Math.max(MIN_PINCH_SPAN, geometry.distance) /
-                    Math.max(MIN_PINCH_SPAN, active.distance))
-              : active.zoom,
-            MIN_ZOOM,
-            MAX_ZOOM,
-          );
-          const ratio = nextZoom / active.zoom;
-          // Keep the image point under the pinch midpoint anchored while scaling.
-          updateView(
-            boundedView(
-              nextZoom,
-              {
-                x: geometry.x - active.centerX - (active.x - active.centerX - active.pan.x) * ratio,
-                y: geometry.y - active.centerY - (active.y - active.centerY - active.pan.y) * ratio,
-              },
-              active.width,
-              active.height,
-            ),
-            true,
-          );
+          updateView(dragView(active, geometry, pointers.current.size === 2), true);
         }}
         onPointerUp={(event) => endPointer(event.pointerId)}
         onPointerCancel={(event) => endPointer(event.pointerId)}
@@ -447,58 +390,44 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
       <div class="lightbox-toolbar lightbox-view-controls">
         {items.length > 1 && (
           <div class="lightbox-gallery-controls">
-            <button
-              class="lightbox-btn"
-              type="button"
-              aria-label="Previous media"
+            <ViewerButton
+              label="Previous media"
+              icon="chevron-left"
               disabled={index <= 0}
               onClick={() => navigate(index - 1)}
-            >
-              <Icon class="glyph-icon" name="chevron-left" />
-            </button>
+            />
             <span class="lightbox-position" aria-live="polite">
               {index + 1} / {items.length}
             </span>
-            <button
-              class="lightbox-btn"
-              type="button"
-              aria-label="Next media"
+            <ViewerButton
+              label="Next media"
+              icon="chevron-right"
               disabled={index >= items.length - 1}
               onClick={() => navigate(index + 1)}
-            >
-              <Icon class="glyph-icon" name="chevron-right" />
-            </button>
+            />
           </div>
         )}
         <div class="lightbox-zoom-controls">
-          <button
-            class="lightbox-btn"
-            type="button"
-            aria-label="Zoom out"
+          <ViewerButton
+            label="Zoom out"
+            icon="minus"
             disabled={zoom <= 1}
             onClick={() => changeZoom(liveView.current.zoom / 2)}
-          >
-            <Icon class="glyph-icon" name="minus" />
-          </button>
-          <button
-            class="lightbox-btn lightbox-zoom"
-            type="button"
-            aria-label="Reset zoom"
+          />
+          <ViewerButton
+            label="Reset zoom"
+            className="lightbox-zoom"
+            text={zoomLabel}
             title={`Current zoom: ${zoomLabel}. Reset to 100%`}
             disabled={zoom === 1 && !pan.x && !pan.y}
             onClick={resetView}
-          >
-            {zoomLabel}
-          </button>
-          <button
-            class="lightbox-btn"
-            type="button"
-            aria-label="Zoom in"
+          />
+          <ViewerButton
+            label="Zoom in"
+            icon="add"
             disabled={zoom >= MAX_ZOOM}
             onClick={() => changeZoom(liveView.current.zoom * 2)}
-          >
-            <Icon class="glyph-icon" name="add" />
-          </button>
+          />
         </div>
       </div>
       <div class="lightbox-toolbar lightbox-actions">
@@ -506,14 +435,12 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
           {current.name || 'Media preview'}
         </span>
         {media.onRemove && (
-          <button
-            class="lightbox-btn lightbox-remove"
-            type="button"
-            aria-label={`Remove ${current.name || 'attachment'}`}
+          <ViewerButton
+            className="lightbox-remove"
+            label={`Remove ${current.name || 'attachment'}`}
+            icon="trash"
             onClick={removeCurrent}
-          >
-            <Icon name="trash" />
-          </button>
+          />
         )}
         <a
           class="lightbox-btn"
@@ -524,20 +451,23 @@ export function Lightbox({ returnFocus, onMount }: LightboxProps = {}) {
           <Icon class="glyph-icon" name="download" />
         </a>
         {current.type === 'image' && !error && <CopyImage key={current.src} image={image} />}
-        <button
-          class="lightbox-btn"
-          type="button"
-          aria-label={maximized ? 'Collapse' : 'Expand'}
+        {markupAllowed && !error && isMarkableGalleryItem(current) && (
+          <span
+            key={`${current.key}-${retryKey}`}
+            ref={(slot) =>
+              mountLightboxMarkup(store, slot, content.current, current, () => close(true))
+            }
+          />
+        )}
+        <ViewerButton
+          label={maximized ? 'Collapse' : 'Expand'}
+          icon={maximized ? 'restore' : 'expand'}
           onClick={() => {
             resetView();
             setMaximized(!maximized);
           }}
-        >
-          <Icon name={maximized ? 'restore' : 'expand'} />
-        </button>
-        <button class="lightbox-btn close-button" type="button" aria-label="Close" onClick={close}>
-          <Icon name="close" />
-        </button>
+        />
+        <ViewerButton label="Close" className="close-button" icon="close" onClick={() => close()} />
       </div>
     </div>
   );

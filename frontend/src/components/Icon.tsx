@@ -73,6 +73,7 @@ export type IconName =
   | 'terminal'
   | 'text-search'
   | 'trash'
+  | 'type'
   | 'widgets'
   | 'wrench';
 

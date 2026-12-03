@@ -1,7 +1,7 @@
 import { cycleThinking, detailsShortcutLabel } from '../domain/thinking';
 import { useThinkingShortcut } from '../hooks/use-thinking-shortcut';
 import { computed, signal, type ReadonlySignal } from '@preact/signals';
-import type { ComponentType } from 'preact';
+import type { ComponentType, RefObject } from 'preact';
 import { rushActive } from '../domain/steering';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useStore } from '../app/context';
@@ -16,8 +16,7 @@ import {
   type Completion,
   type MentionSearchResponse,
 } from '../domain/completions';
-import { attachmentIconName, validateAttachmentFile } from '../domain/attachments';
-import type { Attachment } from '../domain/types';
+import { validateAttachmentFile } from '../domain/attachments';
 import { overlayManager } from '../platform/overlay-manager';
 import { DeferredVoiceOperation } from '../platform/deferred-voice';
 import type { VoiceSnapshot } from '../platform/voice';
@@ -50,17 +49,6 @@ function touchOnlyInput(): boolean {
 // A one-line slash command can't need a new line, so return still runs it on touch.
 function singleLineCommand(value: string): boolean {
   return /^\/\S/.test(value.trim()) && !value.trim().includes('\n');
-}
-
-// Only a prepared image has a thumbnail; everything else reads through its icon.
-function attachmentThumbnail(attachment: Attachment): string {
-  return attachment.id &&
-    attachment.previewURL &&
-    attachment.type.startsWith('image/') &&
-    attachment.status !== 'preparing' &&
-    attachment.status !== 'error'
-    ? attachment.previewURL
-    : '';
 }
 
 export function insertTranscriptAtCaret(value: string, transcript: string, caret: number) {
@@ -289,6 +277,29 @@ function LiveStatus({ live }: { live: LiveStore }) {
 
 let loadedQueuePreview: ComponentType<{ selectedSteering: string | null }> | null = null;
 let queuePreviewImport: Promise<ComponentType<{ selectedSteering: string | null }>> | null = null;
+
+// No attachment strip code or styles on a text-only cold start. Leave files removable
+// even if this optional UI chunk cannot be downloaded (for example after a deploy).
+export const DraftAttachments = lazyComponent<{ prompt: RefObject<HTMLTextAreaElement | null> }>(
+  () =>
+    import('./DraftAttachments')
+      .then((module) => module.DraftAttachments)
+      .catch(() => {
+        return function UnavailableAttachments() {
+          const store = useStore();
+          return (
+            <div role="status">
+              Could not load attachment previews. Reload or remove files.
+              {store.attachments.value.map((file) => (
+                <button key={file.id} type="button" onClick={() => store.removeAttachment(file.id)}>
+                  Remove {file.name}
+                </button>
+              ))}
+            </div>
+          );
+        };
+      }),
+);
 
 // Recovery UI is only needed after an ambiguous send, not to open a chat.
 export const UnconfirmedSendNotice = lazyComponent(() =>
@@ -1025,27 +1036,6 @@ function ConversationComposer() {
     setDragError('');
     return '';
   };
-  const openAttachmentPreview = (attachmentId: string, previewURL: string) => {
-    const images = store.attachments
-      .peek()
-      .map((attachment) => ({ attachment, thumb: attachmentThumbnail(attachment) }))
-      .filter((entry) => entry.thumb)
-      .map(({ attachment, thumb }) => ({
-        key: attachment.id!,
-        src: thumb,
-        type: 'image' as const,
-        name: attachment.name,
-      }));
-    const index = images.findIndex((item) => item.key === attachmentId || item.src === previewURL);
-    if (index < 0) return;
-    store.lightbox.value = {
-      ...images[index],
-      items: images,
-      index,
-      onRemove: (item) => store.removeAttachment(item.key),
-      fallbackFocus: () => textarea.current,
-    };
-  };
   return (
     <footer
       class="composer"
@@ -1127,60 +1117,7 @@ function ConversationComposer() {
               {store.liveStore.capability.value.reason}
             </span>
           )}
-        {store.attachments.value.length > 0 && (
-          <div id="attachmentsStrip" class="attachments">
-            {store.attachments.value.map((attachment) => {
-              const thumb = attachmentThumbnail(attachment);
-              return (
-                <div class="attachment-chip" key={attachment.id}>
-                  {thumb ? (
-                    <button
-                      class="att-preview"
-                      type="button"
-                      aria-label={`Preview ${attachment.name}`}
-                      onClick={() => openAttachmentPreview(attachment.id!, thumb)}
-                    >
-                      <img src={thumb} alt="" />
-                    </button>
-                  ) : (
-                    <Icon
-                      name={attachmentIconName(attachment.type, attachment.name)}
-                      class="att-icon"
-                    />
-                  )}
-                  <span class="att-name">{attachment.name}</span>
-                  {attachment.status === 'preparing' && (
-                    <span class="att-status" role="status">
-                      Preparing {Math.round((attachment.progress || 0) * 100)}%
-                    </span>
-                  )}
-                  {attachment.status === 'error' && (
-                    <span class="att-error" role="alert">
-                      {attachment.error || 'Preparation failed'}
-                      {(attachment.file || attachment.blobRef) && (
-                        <button
-                          type="button"
-                          aria-label={`Retry preparing ${attachment.name}`}
-                          onClick={() => store.retryAttachment(attachment.id)}
-                        >
-                          Retry
-                        </button>
-                      )}
-                    </span>
-                  )}
-                  <button
-                    class="att-remove close-button"
-                    type="button"
-                    aria-label={`Remove ${attachment.name}`}
-                    onClick={() => store.removeAttachment(attachment.id)}
-                  >
-                    <Icon name="close" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        {store.attachments.value.length > 0 && <DraftAttachments prompt={textarea} />}
         {store.config.approvals !== false && approvalChanged && session && (
           <button
             type="button"

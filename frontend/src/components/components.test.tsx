@@ -9,7 +9,7 @@ import type { SessionShareResponse } from '../api/endpoints';
 import type { Attachment, ToolCall } from '../domain/types';
 import { NewChatControls, ToolArguments, Transcript } from './Transcript';
 import { bindTranscriptMedia } from './transcript-media';
-import { Composer } from './Composer';
+import { Composer, DraftAttachments } from './Composer';
 import { DelegationContext, returnToParent } from './DelegationContext';
 import { preloadPathNotes } from './PathNotesLoader';
 import { Markdown } from './Markdown';
@@ -26,8 +26,9 @@ import type { AppConfig } from '../app/config';
 import { initialProjection, reduceResponse } from '../domain/response';
 import { convertServerMessages } from '../domain/transcript';
 import { markdownDocumentBlocks } from '../domain/markdown-document';
-import { readJSON } from '../platform/storage';
+import { readJSON, STORAGE_BASE_KEYS } from '../platform/storage';
 import * as clipboard from '../platform/clipboard';
+import * as imageClipboard from '../platform/clipboard-image';
 import type { MentionSearchResponse } from '../domain/completions';
 
 // jsdom uses a native interval for its animation-frame and focus-fixup loop.
@@ -143,6 +144,7 @@ beforeAll(async () => {
     import('../domain/rich-highlight'),
     import('../domain/rich-katex'),
     ToolArguments.preload(),
+    DraftAttachments.preload(),
     preloadDeferredModals(),
     preloadCompanionPanels(),
   ]);
@@ -1224,7 +1226,7 @@ describe('Preact-owned chat surfaces', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('offers fast mode only for supported models and adds it to the runtime label', async () => {
+  it('offers fast mode only for supported models and adds a badge to the runtime chip', async () => {
     const store = createStore();
     store.selectedProvider.value = 'chatgpt';
     store.selectedModel.value = 'gpt-5.6-sol';
@@ -1233,7 +1235,7 @@ describe('Preact-owned chat surfaces', () => {
         id: 'gpt-5.6-sol',
         name: 'gpt-5.6-sol',
         provider: 'chatgpt',
-        service_tiers: [{ id: 'priority', name: 'fast' }],
+        service_tiers: [{ id: 'priority', name: 'Fast', description: '2x speed, increased usage' }],
       },
     ];
     render(
@@ -1248,13 +1250,23 @@ describe('Preact-owned chat surfaces', () => {
     const fast = screen.getByRole('switch', { name: 'Fast mode' });
     expect(screen.getByText('Fast')).toHaveClass('runtime-popover-label');
     expect(fast).toHaveAttribute('aria-checked', 'false');
+    expect(fast).toHaveAccessibleDescription('2x speed, increased usage');
 
     await userEvent.click(fast);
 
-    expect(store.selectedFast.value).toBe(true);
+    expect(store.runtime.preferredSpeedTier.value).toBe('priority');
     expect(fast).toHaveAttribute('aria-checked', 'true');
-    expect(trigger).toHaveTextContent('gpt-5.6-sol-fast');
-    expect(trigger).toHaveAccessibleName('Runtime settings: gpt-5.6-sol-fast');
+    expect(trigger.querySelector('.runtime-speed-badge')).toHaveTextContent('fast');
+    expect(trigger).toHaveAccessibleName('Runtime settings: gpt-5.6-sol, fast');
+  });
+
+  it('migrates a saved Fast preference without resurrecting it after selecting Standard', () => {
+    localStorage.setItem(STORAGE_BASE_KEYS.legacySelectedFast, '1');
+    const store = createStore();
+    expect(store.runtime.preferredSpeedTier.value).toBe('priority');
+    expect(localStorage.getItem(STORAGE_BASE_KEYS.selectedSpeedTier)).toBe('priority');
+    store.runtime.setSpeedTier('');
+    expect(createStore().runtime.preferredSpeedTier.value).toBe('');
   });
 
   it('inherits provider-enforced fast mode without showing a toggle', async () => {
@@ -1273,7 +1285,7 @@ describe('Preact-owned chat surfaces', () => {
         id: 'gpt-5.6-sol',
         name: 'gpt-5.6-sol',
         provider: 'chatgpt',
-        service_tiers: [{ id: 'priority', name: 'fast' }],
+        service_tiers: [{ id: 'priority', name: 'Fast', description: '2x speed, increased usage' }],
       },
     ];
     render(
@@ -1283,12 +1295,74 @@ describe('Preact-owned chat surfaces', () => {
     );
 
     const trigger = screen.getByRole('button', {
-      name: 'Runtime settings: gpt-5.6-sol-fast',
+      name: 'Runtime settings: gpt-5.6-sol, fast',
     });
-    expect(trigger).toHaveTextContent('gpt-5.6-sol-fast');
+    expect(trigger.querySelector('.runtime-speed-badge')).toHaveTextContent('fast');
     await userEvent.click(trigger);
 
     expect(screen.queryByRole('switch', { name: 'Fast mode' })).not.toBeInTheDocument();
+  });
+
+  it('falls back from Ultrafast when changing models and restores the preferred speed', async () => {
+    const store = createStore();
+    store.selectedProvider.value = 'chatgpt';
+    store.selectedModel.value = 'sol';
+    store.models.value = [
+      {
+        id: 'sol',
+        name: 'Sol',
+        provider: 'chatgpt',
+        service_tiers: [
+          { id: 'ultrafast', name: 'Ultrafast', description: 'Lowest latency' },
+          { id: 'priority', description: '2x speed' },
+        ],
+      },
+      { id: 'astra', name: 'Astra', provider: 'chatgpt', additional_speed_tiers: ['fast'] },
+      { id: 'plain', name: 'Plain', provider: 'chatgpt' },
+    ];
+    render(
+      <StoreContext.Provider value={store}>
+        <Header />
+      </StoreContext.Provider>,
+    );
+
+    const user = userEvent.setup();
+    const trigger = screen.getByRole('button', { name: /^Runtime settings:/ });
+    await user.click(trigger);
+    expect(screen.getByRole('radiogroup', { name: 'Speed' })).toHaveAccessibleDescription(
+      'Normal speed and usage.',
+    );
+    const standard = screen.getByRole('radio', { name: 'Standard' });
+    standard.focus();
+    await user.keyboard('{ArrowLeft}');
+    expect(screen.getByRole('radio', { name: 'Ultrafast' })).toBeChecked();
+    expect(screen.getByRole('radiogroup', { name: 'Speed' })).toHaveAccessibleDescription(
+      'Lowest latency uses more of your plan',
+    );
+    expect(trigger.querySelector('.runtime-speed-badge')).toHaveTextContent('ultrafast');
+
+    const model = screen.getByRole('combobox', { name: 'Runtime model' });
+    await user.selectOptions(model, 'astra');
+    const fallback = "Ultrafast isn't available for astra, so speed fell back to Fast.";
+    expect(await screen.findByText(fallback)).toHaveAttribute('role', 'status');
+    expect(screen.getByRole('switch', { name: 'Fast mode' })).toBeChecked();
+    expect(store.runtime.preferredSpeedTier.value).toBe('ultrafast');
+    expect(trigger.querySelector('.runtime-speed-badge')).toHaveTextContent('fast');
+
+    await user.click(screen.getByRole('button', { name: 'Close runtime settings' }));
+    await user.click(trigger);
+    expect(screen.queryByText(fallback)).not.toBeInTheDocument();
+    const reopenedModel = screen.getByRole('combobox', { name: 'Runtime model' });
+    await user.selectOptions(reopenedModel, 'plain');
+    expect(
+      await screen.findByText(
+        "Ultrafast isn't available for plain, so speed fell back to Standard.",
+      ),
+    ).toBeVisible();
+    expect(trigger.querySelector('.runtime-speed-badge')).toBeNull();
+    await user.selectOptions(reopenedModel, 'sol');
+    expect(screen.getByRole('radio', { name: 'Ultrafast' })).toBeChecked();
+    expect(screen.queryByText(/speed fell back/)).not.toBeInTheDocument();
   });
 
   it('hides fast mode for a model without fast-tier metadata', async () => {
@@ -3287,7 +3361,7 @@ describe('Preact-owned chat surfaces', () => {
     expect(container.querySelector('.message-file')).toHaveTextContent('shot.png');
   });
 
-  it('renders a downloadable upload chip with a MIME icon and size', () => {
+  it('renders a downloadable upload chip with a MIME icon and size', async () => {
     const store = createStore();
     const { container } = transcriptWithAttachments(store, [
       {
@@ -3305,6 +3379,10 @@ describe('Preact-owned chat surfaces', () => {
     expect(chip.querySelector('.message-file-size')).toHaveTextContent('1.2 KB');
     expect(chip.textContent).toContain('archive.zip');
     expect(chip.getAttribute('title')).toBe('Download archive.zip · 1.2 KB');
+    await waitFor(() =>
+      expect(chip.querySelector('svg')).toHaveAttribute('data-icon', 'file-archive'),
+    );
+    expect(container.querySelector('.message-file')).toBe(chip);
   });
 
   it('rebases an upload download link through the Hub node mount', () => {
@@ -11173,6 +11251,9 @@ describe('Preact-owned chat surfaces', () => {
         name: 'one.png',
         type: 'image/png',
         previewURL: 'blob:image-one',
+        width: 320,
+        height: 240,
+        size: 2048,
         status: 'ready',
       },
     ];
@@ -11185,6 +11266,7 @@ describe('Preact-owned chat surfaces', () => {
     expect(chips).toHaveLength(2);
     expect(chips[0].querySelector('svg.att-icon')).not.toBeNull();
     expect(chips[0].querySelector('.att-preview')).toBeNull();
+    expect(chips[1]).toHaveTextContent('320 × 240 · 2 KB');
     expect(chips[1].querySelector('svg.att-icon')).toBeNull();
     expect(chips[1].querySelector('.att-preview img')).toHaveAttribute('src', 'blob:image-one');
   });
@@ -11446,7 +11528,7 @@ describe('Preact-owned chat surfaces', () => {
     });
 
     it('confirms the image was copied and clears the confirmation after three seconds', async () => {
-      const copy = vi.spyOn(clipboard, 'copyImage').mockResolvedValue(undefined);
+      const copy = vi.spyOn(imageClipboard, 'copyImage').mockResolvedValue(undefined);
       const { image } = setup();
       vi.useFakeTimers();
       try {
@@ -11468,7 +11550,7 @@ describe('Preact-owned chat surfaces', () => {
 
     it('immediately announces progress, keeps focus, and prevents duplicate copies', async () => {
       let finish!: () => void;
-      const copy = vi.spyOn(clipboard, 'copyImage').mockReturnValue(
+      const copy = vi.spyOn(imageClipboard, 'copyImage').mockReturnValue(
         new Promise<void>((resolve) => {
           finish = resolve;
         }),
@@ -11494,7 +11576,7 @@ describe('Preact-owned chat surfaces', () => {
 
     it('replaces old success with an in-dialog error when a repeat copy fails, and allows retry', async () => {
       const copy = vi
-        .spyOn(clipboard, 'copyImage')
+        .spyOn(imageClipboard, 'copyImage')
         .mockResolvedValueOnce(undefined)
         .mockRejectedValueOnce(new Error('Clipboard denied'))
         .mockResolvedValueOnce(undefined);
@@ -11532,7 +11614,7 @@ describe('Preact-owned chat surfaces', () => {
     ])('does not leak pending copy feedback after %s then %s', async (action, outcome) => {
       let resolve!: () => void;
       let reject!: (error: Error) => void;
-      vi.spyOn(clipboard, 'copyImage').mockReturnValue(
+      vi.spyOn(imageClipboard, 'copyImage').mockReturnValue(
         new Promise<void>((res, rej) => {
           resolve = res;
           reject = rej;
@@ -11659,7 +11741,7 @@ describe('Preact-owned chat surfaces', () => {
   it.each(['https://example.com/image.png', 'blob:attachment-preview'])(
     'copies the actual lightbox image from %s, not its URL',
     async (src) => {
-      const copy = vi.spyOn(clipboard, 'copyImage').mockResolvedValue(undefined);
+      const copy = vi.spyOn(imageClipboard, 'copyImage').mockResolvedValue(undefined);
       const text = vi.spyOn(clipboard, 'copyText');
       const store = createStore();
       store.lightbox.value = { src, type: 'image' };
@@ -11703,7 +11785,7 @@ describe('Preact-owned chat surfaces', () => {
       'Couldn’t copy image. Try again or use Download.',
     ],
   ])('reports lightbox image clipboard failures inside the dialog: %s', async (error, message) => {
-    vi.spyOn(clipboard, 'copyImage').mockRejectedValue(error);
+    vi.spyOn(imageClipboard, 'copyImage').mockRejectedValue(error);
     const store = createStore();
     store.lightbox.value = { src: 'https://example.com/image.png', type: 'image' };
     render(

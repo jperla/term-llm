@@ -1,5 +1,158 @@
-import type { AppStore } from '../stores/app-store';
+import { signal, type Signal } from '@preact/signals';
+import { rebaseHubAssetURL } from '../app/config';
 import { showAudioMediaError } from '../domain/audio-media';
+import { isDocumentMedia, trustedPublishedMediaURL } from '../domain/published-media';
+import type { Message } from '../domain/types';
+import type { AppStore, LightboxItem } from '../stores/app-store';
+import { startFrameMarkup } from './frame-markup-launcher';
+import { iconElement } from './Icon';
+
+type RowPin = { id: string; inline: boolean } | null;
+const pins = new WeakMap<AppStore, Signal<RowPin>>();
+function rowPin(store: AppStore) {
+  let pin = pins.get(store);
+  if (!pin) pins.set(store, (pin = signal<RowPin>(null)));
+  return pin;
+}
+let galleryKey = 0;
+const gallerySources = new WeakMap<HTMLElement, LightboxItem>();
+const markableGalleryItems = new WeakSet<LightboxItem>();
+const previewMarkup = new WeakMap<HTMLDialogElement, HTMLButtonElement>();
+
+export function previewMarkupButton(preview: HTMLDialogElement, button: HTMLButtonElement): void {
+  previewMarkup.set(preview, button);
+}
+
+export function syncPreviewMarkup(root: HTMLElement, allowed: boolean): void {
+  for (const preview of root.querySelectorAll<HTMLDialogElement>('dialog.html-preview')) {
+    const button = previewMarkup.get(preview);
+    if (allowed && button && !button.parentElement) preview.firstElementChild?.append(button);
+    else if (!allowed) button?.remove();
+  }
+}
+
+export function publishedMediaURL(store: AppStore, value: string, type: string): string {
+  const url = rebaseHubAssetURL(store.config, value);
+  if (!isDocumentMedia(type)) return trustedPublishedMediaURL(url);
+  // Documents must be on this chat's media route, not just a plausible same-origin mount.
+  if (!trustedPublishedMediaURL(url, type)) return '';
+  const parsed = new URL(url, location.href);
+  const mount = store.config.prefix.replace(/\/$/, '');
+  return parsed.pathname.slice(0, parsed.pathname.lastIndexOf('/')) === `${mount}/media`
+    ? parsed.href
+    : '';
+}
+
+export function canMarkMedia(store: AppStore): boolean {
+  const session = store.activeSession.value;
+  const policy = store.composer.attachmentPolicy.value;
+  return (
+    !store.authRequired.value &&
+    store.composer.attachmentsAllowed.value &&
+    (!(session?.delegated || session?.parentSessionId) || store.runActive.value) &&
+    (policy.mimeTypes.includes('*/*') ||
+      policy.mimeTypes.includes('image/png') ||
+      policy.extensions.includes('.png'))
+  );
+}
+
+// Same-origin server-projected tool/attachment media, including configured files routes.
+export function isMarkableMediaURL(src: string): boolean {
+  try {
+    const url = new URL(src, location.href);
+    return !!src && /^https?:$/.test(url.protocol) && url.origin === location.origin;
+  } catch {
+    return false;
+  }
+}
+
+export function launchMediaMarkup(
+  store: AppStore,
+  target: Parameters<typeof startFrameMarkup>[1],
+): void {
+  if (!canMarkMedia(store)) return;
+  startFrameMarkup(store, target, () => {
+    const pin = rowPin(store);
+    const id = target.anchor.closest<HTMLElement>('[data-message-id]')?.dataset.messageId;
+    if (id) {
+      // An open HTML preview stays in the transcript flow until showModal().
+      const inline =
+        !target.anchor.closest('dialog')?.matches(':modal') &&
+        !target.anchor.closest('[aria-modal="true"]');
+      pin.value = { id, inline };
+    }
+    return () => {
+      pin.value = null;
+    };
+  });
+}
+
+export function editingInlineMedia(store: AppStore): boolean {
+  return !!rowPin(store).value?.inline;
+}
+
+export function mediaWindowLimit(store: AppStore, messages: Message[], limit: number): number {
+  const pin = rowPin(store).value;
+  if (!pin) return limit;
+  const row = messages.findIndex(({ id }) => id === pin.id);
+  if (row < 0) return limit;
+  // An assistant/tool row belongs to the next user boundary up from it.
+  let turns = messages[row].role === 'user' ? 0 : 1;
+  for (let i = row; i < messages.length; i += 1) if (messages[i].role === 'user') turns++;
+  return Math.max(limit, turns);
+}
+
+export function mediaMarkupButton(
+  store: AppStore,
+  target: Omit<Parameters<typeof startFrameMarkup>[1], 'trigger'>,
+  className = 'icon-btn frame-markup-pencil',
+): HTMLButtonElement {
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = className;
+  trigger.title = `Mark up ${target.source instanceof HTMLIFrameElement ? 'preview' : target.source instanceof HTMLVideoElement ? 'video' : 'image'}`;
+  trigger.setAttribute('aria-label', trigger.title);
+  trigger.append(iconElement('edit'));
+  trigger.onclick = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    launchMediaMarkup(store, { ...target, trigger });
+  };
+  return trigger;
+}
+
+export function mountToolImageMarkup(
+  store: AppStore,
+  anchor: HTMLElement | null,
+  name: string,
+  allowed: boolean,
+): void {
+  if (!anchor) return;
+  const button = anchor.querySelector('.frame-markup-pencil');
+  if (!allowed) button?.remove();
+  else if (!button) {
+    const source = anchor.querySelector('img');
+    if (source) anchor.append(mediaMarkupButton(store, { source, name, anchor }));
+  }
+}
+
+/** Snapshot only application-registered gallery entries. Model HTML can have arbitrary data attributes. */
+export function gallerySource(
+  node: HTMLElement | null,
+  src: string,
+  type: LightboxItem['type'],
+  name: string,
+  markable = true,
+): void {
+  if (!node) return;
+  const item = { key: String(++galleryKey), src, type, name };
+  gallerySources.set(node, item);
+  if (markable && isMarkableMediaURL(src)) markableGalleryItems.add(item);
+}
+
+export function isMarkableGalleryItem(item: LightboxItem): boolean {
+  return markableGalleryItems.has(item);
+}
 
 const pauseTranscriptPlayers = new Set<() => void>();
 
@@ -49,19 +202,23 @@ export function bindTranscriptMedia(root: HTMLElement): () => void {
   };
 }
 
-export function openMediaGallery(store: AppStore, src: string, type: 'image' | 'video'): void {
-  const nodes = [...document.querySelectorAll<HTMLElement>('[data-lightbox-src]')];
-  const items = nodes
-    .map((node, index) => ({
-      key: node.dataset.lightboxKey || `${node.dataset.lightboxSrc}-${index}`,
-      src: node.dataset.lightboxSrc || '',
-      type: node.dataset.lightboxType === 'video' ? ('video' as const) : ('image' as const),
-      name: node.dataset.lightboxName || '',
-    }))
-    .filter((item) => item.src);
+export function openMediaGallery(
+  store: AppStore,
+  src: string,
+  type: LightboxItem['type'],
+  markableName?: string,
+): void {
+  const items = [...document.querySelectorAll<HTMLElement>('.message-image-button')].flatMap(
+    (node) => {
+      const item = gallerySources.get(node);
+      return item?.src ? [item] : [];
+    },
+  );
   let index = items.findIndex((item) => item.src === src && item.type === type);
   if (index < 0) {
-    items.push({ key: `${src}-${items.length}`, src, type, name: '' });
+    const item = { key: `${src}-${items.length}`, src, type, name: markableName || '' };
+    if (markableName !== undefined && isMarkableMediaURL(src)) markableGalleryItems.add(item);
+    items.push(item);
     index = items.length - 1;
   }
   store.lightbox.value = { ...items[index], items, index };

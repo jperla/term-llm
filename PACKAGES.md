@@ -70,6 +70,7 @@ One line per root-module package, generated from package doc comments by `make d
 - `internal/app/serve/liveprogress` — renders delegated-run events as templated voice progress notes.
 - `internal/app/serve/mcpweb` — provides MCP connection management, OAuth HTTP handling, and standalone tool hosting.
 - `internal/app/serve/mentionsearch` — serves composer file and model mention search with bounded caches.
+- `internal/app/serve/modelcatalog` — prepares provider-scoped discovery and model rows for Web pickers.
 - `internal/app/serve/modelswap` — holds the provider-independent rules for how a mid-conversation model switch attempt ends.
 - `internal/app/serve/notification` — owns notification HTTP attribution, presence, and cancellation.
 - `internal/app/serve/protocol` — encodes and parses the OSC 7770 markers that frame serve shell commands and output.
@@ -180,7 +181,7 @@ One line per root-module package, generated from package doc comments by `make d
 - `internal/mitmca` — provides the ephemeral certificate authority shared by term-llm's loopback TLS proxies.
 - `internal/modelpolicy` — enforces the ordered intersection of agent model rules.
 - `internal/modelsdev` — fetches and caches the shared models.dev catalog, preserving provider namespaces, metadata, and the distinction between missing and free rates.
-- `internal/music` — generates music through the ElevenLabs and Venice providers and saves it.
+- `internal/music` — generates music through the ElevenLabs, Gemini, and Venice providers and saves it.
 - `internal/notification` — defines the shared Web Push wire envelope, completion display text and event identity helpers.
 - `internal/oauth` — implements ChatGPT, Copilot and Grok OAuth login and refresh flows.
 - `internal/openaiapi` — resolves the public OpenAI API endpoint settings shared by every API-key OpenAI client (Responses, model listing, embeddings, images and transcription).
@@ -219,6 +220,7 @@ One line per root-module package, generated from package doc comments by `make d
 - `internal/session/authordb` — owns the additive display-attribution schema and batched directory queries.
 - `internal/session/branchtree` — defines and orders the persisted conversation fork tree.
 - `internal/session/cacherouting` — owns the sessions.cache_routing_id schema and SQL: the provider prompt-cache routing ID that forks inherit and compaction replaces.
+- `internal/session/modelevidence` — owns SQL for a session's observed model selection and context window.
 - `internal/session/notificationdb` — implements durable logical-turn ownership and fenced notification delivery on the session SQLite transaction.
 - `internal/session/searchindex` — owns the frozen visible-message predicate and covering index for session search.
 - `internal/session/searchrank` — ranks sessions by title and conversation matches.

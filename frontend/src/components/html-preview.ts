@@ -7,6 +7,8 @@ import {
 import { decorateRichContent, renderMarkdown, type MarkdownMediaTarget } from '../domain/markdown';
 import { applyDocumentURLPolicy } from '../domain/markdown-document';
 import { iconElement, type IconName } from './Icon';
+import type { AppStore } from '../stores/app-store';
+import { canMarkMedia, mediaMarkupButton, previewMarkupButton } from './transcript-media';
 import './html-preview.css';
 
 // A sandboxed frame can't be measured by the chat. Accept only a numeric size
@@ -65,11 +67,37 @@ function previewButton(label: string, icon: IconName): HTMLButtonElement {
   return button;
 }
 
+/** Leave a paint for the inline dialog to reclaim its height and for transcript
+ * resize/scroll anchoring to settle. A newer reading gesture always wins. */
+function afterPreviewClose(preview: HTMLDialogElement, reveal: () => void) {
+  const input = new AbortController();
+  for (const type of ['pointerdown', 'wheel', 'keydown', 'touchmove'])
+    window.addEventListener(type, () => input.abort(), {
+      capture: true,
+      passive: true,
+      signal: input.signal,
+    });
+  preview.addEventListener(
+    'close',
+    () => {
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (input.signal.aborted) return;
+          input.abort();
+          reveal();
+        }),
+      );
+    },
+    { once: true, signal: input.signal },
+  );
+}
+
 /** Keep one connected iframe: moving it between inline and modal containers would reload the demo. */
 export async function openDocumentPreview(
   launcher: HTMLButtonElement,
   { url, type: kind, name }: MarkdownMediaTarget,
   automatic: boolean,
+  store: AppStore | null = null,
 ): Promise<void> {
   if (!launcher.isConnected) return;
   if (!isDocumentMedia(kind) || !trustedPublishedMediaURL(url, kind))
@@ -169,10 +197,33 @@ export async function openDocumentPreview(
     parent.childElementCount === 1 &&
     parent.textContent.trim() === launcher.textContent.trim();
   (standalone ? parent : launcher).replaceWith(preview);
+  let skipReturnFocus = false;
   if (frame?.contentWindow) previews.set(frame.contentWindow, preview);
+  if (frame && store) {
+    const mark = mediaMarkupButton(
+      store,
+      {
+        source: frame,
+        name: name || title.textContent,
+        anchor: frame,
+        exitViewer: (afterClose) => {
+          if (!preview.matches(':modal')) return;
+          if (afterClose) afterPreviewClose(preview, afterClose);
+          skipReturnFocus = true;
+          preview.close();
+        },
+      },
+      'html-preview-toggle',
+    );
+    previewMarkupButton(preview, mark);
+    if (canMarkMedia(store)) header.append(mark);
+  }
   if (!automatic) toggle.focus({ preventScroll: true });
 
+  const markupActive = () =>
+    preview.querySelector('[data-frame-markup-active],.frame-markup-switch');
   toggle.onclick = () => {
+    if (markupActive()) return;
     if (preview.matches(':modal')) {
       preview.close();
     } else {
@@ -188,9 +239,13 @@ export async function openDocumentPreview(
   preview.onkeydown = (event) => {
     if (event.key === 'Escape' && preview.matches(':modal')) event.stopPropagation();
   };
+  preview.oncancel = (event) => {
+    if (markupActive()) event.preventDefault();
+  };
   preview.onclose = () => {
     preview.open = true;
     setIcon(false);
-    toggle.focus({ preventScroll: true });
+    if (!skipReturnFocus) toggle.focus({ preventScroll: true });
+    skipReturnFocus = false;
   };
 }

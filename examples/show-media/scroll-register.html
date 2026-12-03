@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scroll register · cooperative frame example</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px system-ui, sans-serif; color: #e4eae5; background: #183330; }
+  main { height: 100vh; overflow: auto; }
+  .track { height: 1000000px; }
+  canvas { position: sticky; top: 0; display: block; width: 100%; height: 100vh; }
+</style>
+<main aria-label="Scroll to choose a depth" tabindex="0"><div class="track"><canvas aria-label="Scrolling depth register"></canvas></div></main>
+<script>
+  const main = document.querySelector('main');
+  const view = document.querySelector('canvas');
+  function draw(canvas, w, h, offset) {
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
+    ctx.fillStyle = '#183330';
+    ctx.fillRect(0, 0, w, h);
+    ctx.font = '16px system-ui, sans-serif';
+    for (let i = Math.floor(offset / 56); i <= Math.ceil((offset + h) / 56); i++) {
+      const y = i * 56 - offset;
+      ctx.fillStyle = '#53716a';
+      ctx.fillRect(16, y, w - 32, 1);
+      ctx.fillStyle = '#d7e9dc';
+      ctx.fillText(i.toLocaleString() + '   /   depth register', 24, y + 32);
+    }
+  }
+  function paint() {
+    const w = main.clientWidth, h = main.clientHeight;
+    if (!w || !h) return;
+    if (view.width !== w || view.height !== h) { view.width = w; view.height = h; }
+    draw(view, w, h, main.scrollTop);
+  }
+  new ResizeObserver(paint).observe(main);
+  main.addEventListener('scroll', paint, {passive: true});
+  paint();
+
+  // A preview opts in by returning pixels, never markup, URLs, or a full-page capture.
+  window.addEventListener('message', async ({source, origin, data}) => {
+    if (source !== parent || parent === window || !data || data.type !== 'term-llm:frame-snapshot-request' ||
+        typeof data.id !== 'string' || !Number.isSafeInteger(data.maxWidth) || !Number.isSafeInteger(data.maxHeight)) return;
+    const w = main.clientWidth, h = main.clientHeight;
+    const scale = Math.min(1, data.maxWidth / w, data.maxHeight / h, 1536 / Math.max(w, h), Math.sqrt(1000000 / w / h));
+    if (!(scale > 0) || !w || !h) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(w * scale));
+    canvas.height = Math.max(1, Math.floor(h * scale));
+    draw(canvas, w, h, main.scrollTop);
+    const pngBlob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    canvas.width = canvas.height = 0;
+    if (!pngBlob || pngBlob.size > Math.min(data.maxBytes, 1048576)) return;
+    const png = await pngBlob.arrayBuffer();
+    source.postMessage({type: 'term-llm:frame-snapshot-response', id: data.id, png}, origin, [png]);
+  });
+</script>
+</html>

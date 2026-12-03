@@ -77,7 +77,7 @@ export class OverlayManager {
     return token;
   }
 
-  release(token: symbol): void {
+  release(token: symbol, { restoreFocus = true } = {}): void {
     const index = this.stack.findIndex((entry) => entry.token === token);
     if (index < 0) return;
     const wasTop = index === this.stack.length - 1;
@@ -104,7 +104,8 @@ export class OverlayManager {
             remainingIndex === this.stack.length - 1 ? remaining.surfaceWasInert : true;
       });
     }
-    if (wasTop && entry.returnFocus?.isConnected) entry.returnFocus.focus({ preventScroll: true });
+    if (wasTop && restoreFocus && entry.returnFocus?.isConnected)
+      entry.returnFocus.focus({ preventScroll: true });
   }
 
   isTop(token: symbol): boolean {

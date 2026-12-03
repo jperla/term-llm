@@ -5,56 +5,144 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/term-llm/term-llm/internal/llm/core"
 )
 
-// ChatGPTCatalogModelServiceTier peels off -fast only when the supplied catalog
-// advertises priority for the exact base ID or the supported effort variant.
-// A literal catalog ID takes precedence over any suffix interpretation.
+// ChatGPTCatalogModelServiceTier peels off a speed suffix only when the supplied
+// catalog advertises that tier. A literal catalog ID always takes precedence.
 func ChatGPTCatalogModelServiceTier(catalog []ModelInfo, model string) (string, string) {
 	model = strings.TrimSpace(model)
-	if !strings.HasSuffix(model, "-fast") || slices.ContainsFunc(catalog, func(info ModelInfo) bool { return info.ID == model }) {
+	candidate, tier := splitChatGPTTierSuffix(model)
+	if tier == "" || slices.ContainsFunc(catalog, func(info ModelInfo) bool { return info.ID == model }) {
 		return model, ""
 	}
-	candidate := strings.TrimSuffix(model, "-fast")
 	base, _, _, _ := SplitCatalogModelEffort(catalog, candidate)
-	for _, info := range catalog {
-		if info.ID == base && ModelSupportsFast(info) {
-			return candidate, ServiceTierFast
+	if slices.ContainsFunc(catalog, func(info ModelInfo) bool {
+		return info.ID == base && core.ModelSupportsSpeedTier(info, tier)
+	}) {
+		return candidate, tier
+	}
+	return model, ""
+}
+
+// HasChatGPTSpeedSuffix reports whether a model ends in a recognized speed
+// spelling. It does not distinguish literal catalog IDs from speed aliases.
+func HasChatGPTSpeedSuffix(model string) bool {
+	_, tier := splitChatGPTTierSuffix(strings.TrimSpace(model))
+	return tier != ""
+}
+
+func splitChatGPTTierSuffix(model string) (string, string) {
+	for _, suffix := range []string{ServiceTierFastAlias, ServiceTierUltrafast} {
+		if candidate, ok := strings.CutSuffix(model, "-"+suffix); ok {
+			return candidate, NormalizeServiceTier(suffix)
 		}
 	}
 	return model, ""
 }
 
-// requestModelSelection resolves model, effort and service tier together. A
-// delegated request never consults the direct account's catalog to parse a suffix.
-func (p *ChatGPTProvider) requestModelSelection(ctx context.Context, model, explicitEffort string) (string, string, string) {
-	if p.baseURL == "" || !p.creds.Delegated() {
-		model, tier := chatGPTModelServiceTier(model)
-		base, effort := parseModelEffortForProvider("chatgpt", model)
-		return base, firstNonEmpty(explicitEffort, effort, p.effort), firstNonEmpty(tier, p.serviceTier)
+func resolveChatGPTRequestTier(catalog func() []ModelInfo, model, tier string, req Request) string {
+	if req.ServiceTierSet || strings.TrimSpace(req.ServiceTier) != "" {
+		tier = NormalizeServiceTier(req.ServiceTier)
 	}
-
-	catalog := sync.OnceValue(func() []ModelInfo {
-		models, err := p.proxyChatGPTModelFacts(ctx, false)
-		if err == nil {
-			return models
+	if tier == ServiceTierFast || tier == ServiceTierUltrafast {
+		for _, info := range catalog() {
+			if info.ID == model {
+				return core.ResolveModelServiceTier(info, tier)
+			}
 		}
-		// A transient refresh failure must not change what a previously
-		// advertised selection means. Never fall back to another route.
-		return p.cachedDelegatedModelFacts()
-	})
-	base, effort, tier := delegatedChatGPTSelection(catalog, model)
+	}
+	return tier
+}
+
+// requestModelSelection resolves the request and the configured default using
+// the same snapshot. Delegation never uses the direct account's catalog.
+func (p *ChatGPTProvider) requestModelSelection(ctx context.Context, req Request) (string, string, string, error) {
+	model := chooseModel(req.Model, p.model)
+	explicitEffort := strings.TrimSpace(req.ReasoningEffort)
+	loadCatalog := sync.OnceValues(func() ([]ModelInfo, bool) { return p.requestModelCatalog(ctx, model, req) })
+	catalog := func() []ModelInfo { models, _ := loadCatalog(); return models }
+	parse := directChatGPTSelection
+	if p.delegated() {
+		parse = delegatedChatGPTSelection
+	}
+	base, effort, tier := parse(catalog, model)
 	if model != p.model && (tier == "" || (effort == "" && explicitEffort == "")) {
-		_, defaultEffort, defaultTier := delegatedChatGPTSelection(catalog, p.model)
+		_, defaultEffort, defaultTier := parse(catalog, p.model)
 		effort = firstNonEmpty(effort, defaultEffort)
 		tier = firstNonEmpty(tier, defaultTier)
 	}
-	return base, firstNonEmpty(explicitEffort, effort), firstNonEmpty(tier, p.serviceTier)
+	effectiveEffort := firstNonEmpty(explicitEffort, effort)
+	if p.speedModelAdmission != nil && HasChatGPTSpeedSuffix(model) {
+		models, fresh := loadCatalog()
+		if err := p.speedModelAdmission(model, base, effectiveEffort, models, fresh); err != nil {
+			return "", "", "", err
+		}
+	}
+	return base, effectiveEffort, resolveChatGPTRequestTier(catalog, base, firstNonEmpty(tier, p.serviceTier), req), nil
+}
+
+func (p *ChatGPTProvider) delegated() bool { return p.baseURL != "" && p.creds.Delegated() }
+
+func (p *ChatGPTProvider) requestModelCatalog(ctx context.Context, model string, req Request) ([]ModelInfo, bool) {
+	if p.delegated() {
+		models, err := p.proxyChatGPTModelFacts(ctx, false)
+		if err == nil {
+			return models, true
+		}
+		return p.cachedDelegatedModelFacts(), false
+	}
+	if p.baseURL != "" {
+		return nil, false
+	}
+	cache, _ := loadChatGPTModelsCacheForAccount(chatGPTModelsClientVersion, p.creds.AccountID)
+	if len(cache.Models) != 0 && time.Since(cache.FetchedAt) <= chatGPTModelsCacheTTL {
+		return cache.Models, true
+	}
+	_, tier := splitChatGPTTierSuffix(model)
+	_, configuredSuffix := splitChatGPTTierSuffix(p.model)
+	// Only fetch for speed selection. A stale catalog is a fallback, not
+	// evidence that an account still has the same speed entitlements.
+	requested := req.ServiceTier
+	if !req.ServiceTierSet && strings.TrimSpace(requested) == "" {
+		requested = p.serviceTier
+	}
+	if tier != "" || configuredSuffix != "" || isChatGPTSpeedTier(requested) {
+		if models, err := p.refreshChatGPTModelFacts(ctx); err == nil {
+			return models, true
+		}
+	}
+	return cache.Models, false
+}
+
+func isChatGPTSpeedTier(tier string) bool {
+	switch NormalizeServiceTier(tier) {
+	case ServiceTierFast, ServiceTierUltrafast:
+		return true
+	default:
+		return false
+	}
+}
+
+func directChatGPTSelection(catalog func() []ModelInfo, model string) (base, effort, tier string) {
+	model = strings.TrimSpace(model)
+	if _, tier := splitChatGPTTierSuffix(model); tier != "" {
+		return delegatedChatGPTSelection(catalog, model)
+	}
+	if _, suffix := trimKnownEffortSuffix(model); suffix {
+		if base, effort, _, found := SplitCatalogModelEffort(catalog(), model); found {
+			return base, effort, ""
+		}
+	}
+	base, effort = parseModelEffortForProvider("chatgpt", model)
+	return base, effort, ""
 }
 
 func delegatedChatGPTSelection(catalog func() []ModelInfo, model string) (base, effort, tier string) {
 	model = strings.TrimSpace(model)
-	if strings.HasSuffix(model, "-fast") {
+	if _, tier := splitChatGPTTierSuffix(model); tier != "" {
 		models := catalog()
 		candidate, tier := ChatGPTCatalogModelServiceTier(models, model)
 		if tier == "" {
@@ -76,6 +164,14 @@ func delegatedChatGPTSelection(catalog func() []ModelInfo, model string) (base, 
 		}
 	}
 	return base, effort, ""
+}
+
+func (p *ChatGPTProvider) cachedDirectModelFacts() []ModelInfo {
+	if p.baseURL != "" {
+		return nil
+	}
+	cache, _ := loadChatGPTModelsCacheForAccount(chatGPTModelsClientVersion, p.creds.AccountID)
+	return cache.Models
 }
 
 func (p *ChatGPTProvider) cachedDelegatedModelFacts() []ModelInfo {

@@ -30,6 +30,11 @@ models to 128 safe-identity bytes, and retained scalar JSON to 512 bytes each (7
 The finite emitted schema fits within 4 KiB. Buffers are discarded at finalization
 or immediately on overflow; no raw body is persisted or exported.
 
+For Responses WebSocket turns, the same tier allowlist applies to the top-level
+`service_tier` in a matched `response.create` message. The observer does not
+capture other settings from WebSocket messages. Oversized or over-depth
+messages yield no request metadata for the matching turn.
+
 `Metadata.state` is independent of response usage:
 
 - `observed`: complete valid JSON and allowlisted settings. Absent fields were not sent.
@@ -50,12 +55,23 @@ provider labels. Structural validation is scoped to the wire family; unrelated
 extensions are skipped. No settings become pricing inputs or served-model fallbacks.
 
 Gemini matches exact endpoint-relative `/models/`, `/v1/models/` and
-`/v1beta/models/` RPC paths, splitting the final RPC colon. Bedrock splits escaped
-`/model/<id>/invoke` or `/invoke-with-response-stream` segments before unescaping
-the model, preserving encoded ARN/profile slashes. Opaque or ARN-shaped model
-identities require the exact `anthropic_version: bedrock-2023-05-31` body marker
-before Messages settings are interpreted. All model identities retain the same
-128-byte allowlist bound; Converse and non-Anthropic schemas remain unsupported.
+`/v1beta/models/` RPC paths, splitting the final RPC colon.
+[Gemini Interactions](https://aistudio.google.com/api-reference/interactions-api/create-interaction)
+is separate (`gemini_interactions`): only `POST /interactions`, `POST /v1/interactions`
+and `POST /v1beta/interactions` relative to the upstream root qualify. A local
+route alias is not endpoint evidence. Interactions projects only the safe body
+`model`, `stream`, `background`, `service_tier` (`standard`, `flex`, `priority`), and the
+`generation_config` fields `thinking_level`, `thinking_summaries`, and
+`max_output_tokens`. Inputs (including prompts, lyrics and inline audio), tools,
+continuation tokens, and other fields are not projected. A request's `stream`
+flag is observable independently of any response observation support.
+
+Bedrock splits escaped `/model/<id>/invoke` or `/invoke-with-response-stream`
+segments before unescaping the model, preserving encoded ARN/profile slashes.
+Opaque or ARN-shaped model identities require the exact
+`anthropic_version: bedrock-2023-05-31` body marker before Messages settings are
+interpreted. All model identities retain the same 128-byte allowlist bound;
+Converse and non-Anthropic schemas remain unsupported.
 
 Run tests/benchmarks through isolated wrappers:
 

@@ -28,20 +28,27 @@ func TestAgentCompletionCollectionSuppressesWakeAndPreservesMedia(t *testing.T) 
 	spawned := lifecycleResult(t, lifecycleCall(t, tool, ctx, `{"agent_name":"developer","prompt":"draw","notify_when_done":true,"wait":0}`))
 	<-child.entered
 	close(child.release)
-	if err := tool.Drain(context.Background()); err != nil {
+	waitCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := tool.Drain(waitCtx); err != nil {
 		t.Fatal(err)
 	}
+	// Drain waits for the child to finish, not for the wake callback that
+	// runs after completion. Wait for that callback's own signal.
 	select {
 	case parent := <-wake:
 		if parent != "parent" {
 			t.Fatalf("wrong wake target %q", parent)
 		}
-	default:
-		t.Fatal("completion did not wake parent")
+	case <-waitCtx.Done():
+		t.Fatalf("completion did not wake parent: %v", waitCtx.Err())
 	}
 	// Simulate process restart: in-memory media is lost, but the uncollected
 	// persisted artifact remains available through wait_agent.
-	stored, _ := store.GetAgentRun(ctx, spawned.AgentID)
+	stored, err := store.GetAgentRun(ctx, spawned.AgentID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(stored.Media) != 1 || !stored.CollectedAt.IsZero() {
 		t.Fatalf("media not persisted before restart: %+v", stored)
 	}
@@ -85,22 +92,55 @@ func TestPendingAgentEventsRecoverSameProcessReloadWithoutResumingChild(t *testi
 	}
 }
 
-func TestAgentNotifyRequiresTrustedHost(t *testing.T) {
-	store, err := session.NewSQLiteStore(session.Config{Enabled: true, Path: filepath.Join(t.TempDir(), "session.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	tool := NewSpawnAgentTool(SpawnConfig{MaxParallel: 1, MaxDepth: 2}, 0)
-	tool.SetRunner(&persistentLifecycleRunner{lifecycleRunner: &lifecycleRunner{}, store: store})
-	ctx := core.ContextWithSessionID(context.Background(), "parent")
-	for _, origin := range []QueueAgentOriginContext{{}, {Origin: QueueAgentOriginWeb, SessionID: "other"}, {Origin: QueueAgentOriginTelegram, SessionID: "parent"}} {
-		requestCtx := ContextWithQueueAgentOrigin(ctx, origin)
-		requestCtx = ContextWithAgentCompletionWake(requestCtx, func(string) { t.Fatal("untrusted wake") })
-		out := lifecycleCall(t, tool, requestCtx, `{"agent_name":"developer","prompt":"work","notify_when_done":true,"wait":0}`)
-		if !out.IsError || !strings.Contains(out.Content, "requires a persistent web parent") {
-			t.Fatalf("origin=%+v output=%+v", origin, out)
-		}
+// An untrusted or non-web host ignores notify_when_done instead of refusing
+// the spawn; only a detached, still-running child gets a wait_agent notice.
+func TestAgentNotifyIgnoredOnUntrustedHost(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		origin QueueAgentOriginContext
+		inline bool
+	}{
+		{"none", QueueAgentOriginContext{}, false},
+		{"tui", QueueAgentOriginContext{Origin: "tui", SessionID: "parent"}, false},
+		{"tui inline", QueueAgentOriginContext{Origin: "tui", SessionID: "parent"}, true},
+		{"other web session", QueueAgentOriginContext{Origin: QueueAgentOriginWeb, SessionID: "other"}, false},
+		{"telegram", QueueAgentOriginContext{Origin: QueueAgentOriginTelegram, SessionID: "parent"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := session.NewSQLiteStore(session.Config{Enabled: true, Path: filepath.Join(t.TempDir(), "session.db")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			child := &lifecycleRunner{entered: make(chan string, 1), release: make(chan struct{})}
+			tool := NewSpawnAgentTool(SpawnConfig{MaxParallel: 1, MaxDepth: 2}, 0)
+			tool.SetRunner(&persistentLifecycleRunner{lifecycleRunner: child, store: store})
+			ctx := ContextWithQueueAgentOrigin(core.ContextWithSessionID(context.Background(), "parent"), tc.origin)
+			ctx = ContextWithAgentCompletionWake(ctx, func(string) {})
+			args := `{"agent_name":"developer","prompt":"work","notify_when_done":true,"wait":0}`
+			if tc.inline {
+				close(child.release)
+				args = `{"agent_name":"developer","prompt":"work","notify_when_done":true,"wait":60}`
+			}
+			out := lifecycleCall(t, tool, ctx, args)
+			result := lifecycleResult(t, out)
+			if out.IsError || result.AgentID == "" || strings.Contains(result.Notice, "wait_agent") == tc.inline {
+				t.Fatalf("output=%+v", out)
+			}
+			<-child.entered
+			if !tc.inline {
+				close(child.release)
+			}
+			waitCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			if err := tool.Drain(waitCtx); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := store.GetAgentRun(context.Background(), result.AgentID)
+			if err != nil || stored.NotifyWhenDone || stored.NotifyOrigin != "" {
+				t.Fatalf("stored run = %+v, %v", stored, err)
+			}
+		})
 	}
 }
 

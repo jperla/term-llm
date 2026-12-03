@@ -24,7 +24,11 @@ term-llm models --provider zen
 term-llm models --provider opencode-go --json
 ```
 
-`providers` describes term-llm's integrations and local configuration. It is not a connectivity or account-entitlement check. `models` queries the selected backend when its adapter supports discovery; the default provider is used when `--provider` is omitted. `gemini` and `bedrock` currently show curated model names rather than a live account catalog. Other adapters may use cached or fallback metadata when offline.
+`providers` describes term-llm's integrations and local configuration. It is not a connectivity or account-entitlement check. `models` queries the selected backend when its adapter supports discovery; the default provider is used when `--provider` is omitted. `gemini` queries Google’s `models.list` endpoint for models supporting `generateContent`; `bedrock` shows curated names. Other adapters may use cached or fallback metadata when offline.
+
+For example, `agy-bin:gemini-4-neon-high` and `gemini:gemini-4-neon-high` select Neon High through different backends. The latter calls the Gemini Developer API with model ID `gemini-4-neon` and `thinkingConfig.thinkingLevel: HIGH`. It uses your API key, not your Antigravity quota. Neon and Hydrogen expose `low`, `medium`, `high`, and `xhigh`; Carbon and Argon expose `low`, `medium`, and `high`. Google’s model list does not enumerate effort levels, so newly discovered IDs are selectable without speculative suffixes. With a named Gemini profile such as `work` configured for Carbon, `-p work-high` is valid; `-p work-xhigh` is rejected locally rather than turned into a nonexistent model ID. An explicit `providers.<name>.models` list takes precedence in the Web and terminal pickers. To inspect local Gemini choices without contacting Google, run `term-llm models -p gemini --stale`; the normal command still reports upstream errors.
+
+For Gemini model discovery, an omitted `base_url` may use `GEMINI_API_KEY`. A configured `base_url` requires its own `api_key` (for example, `${WORK_GEMINI_KEY}`) or a proxy-bound token. An unset key reference does not fall back to the ambient key. Pickers and completions read local `file://` keys, but skip unresolved deferred endpoints (including `file://`) and do not run commands, query SRV records, or unlock a vault. The explicit `models` command can resolve those sources; `--stale` does not query the models API. This rule concerns discovery, not inference.
 
 `term-llm providers` lists **configured** providers first, with where their setup came from: `config.yaml` (named under `providers:`), `default` (`default_provider`), `$ENV_VAR` (an API-key variable such as `OPENROUTER_API_KEY`), `signed in` (term-llm OAuth or a logged-in companion CLI), or `CLI installed` (`claude` on `PATH`). Built-ins that are not set up follow with the step that would set them up. The web UI provider picker and the chat `/model` picker show only configured providers.
 
@@ -149,7 +153,7 @@ Use `term-llm config path` to locate configuration. Native OAuth uses [`credenti
 | `openai` | `openai` | api_key; `OPENAI_API_KEY` | api_key (upstream listing) |
 | `chatgpt` | `chatgpt` | oauth; run term-llm auth login chatgpt | chatgpt (upstream listing) |
 | `grok` | `grok` | oauth; run term-llm auth login grok | grok (upstream listing) |
-| `gemini` | `gemini` | api_key; `GEMINI_API_KEY` | curated (local catalog) |
+| `gemini` | `gemini` | api_key; `GEMINI_API_KEY` | api_key (upstream listing) |
 | `openrouter` | `openrouter` | api_key; `OPENROUTER_API_KEY` | api_key (upstream listing) |
 | `xai` | `xai` | api_key; `XAI_API_KEY` | api_key (upstream listing) |
 | `venice` | `venice` | api_key; `VENICE_API_KEY` | api_key (upstream listing) |
@@ -354,9 +358,11 @@ OpenAI-compatible providers remain HTTP/SSE by default. WebSocket defaults are n
 term-llm models --provider chatgpt
 term-llm ask --provider chatgpt:gpt-6-astra "Explain this design"
 term-llm ask --provider chatgpt:gpt-6-astra-fast "Explain this design"
+# If your catalog lists Ultrafast for this model:
+term-llm ask --provider chatgpt:gpt-6.2-sol-high-ultrafast "Explain this design"
 ```
 
-The `-fast` suffix requests the fast/priority service tier; it does not select `fast_model` or a different model. Support depends on the model/account. Choose reasoning effort from the catalog's advertised values rather than assuming every GPT-family suffix is available. Astra's bundled context recommendation is 372K, with an 872K fallback maximum; the account's known maximum and explicit configuration govern the selected budget as described below.
+The `-fast` and `-ultrafast` suffixes request the Fast (`priority`) and Ultrafast service tiers, not a different model or `fast_model`. Place the speed suffix after the optional reasoning effort. `term-llm models -p chatgpt` shows the speeds and efforts available to your account. An exact catalog ID takes precedence; a suffix that the base model doesn't advertise is treated as part of the literal model name. Astra's bundled context recommendation is 372K, with an 872K fallback maximum; the account's known maximum and explicit configuration govern the selected budget as described below.
 
 Do not infer public OpenAI API support, pricing, or advanced Responses controls from an OAuth catalog entry. Those paths have separate capability gates.
 
@@ -701,7 +707,7 @@ Use `base_url` when the standard `/chat/completions` path should be appended aut
 | `fast_provider` | string | Optional provider key to use when the `fast_model` should run on a different configured provider than this one. Without `fast_model`, the target provider's own fast model is used. |
 | `use_previous_response_id` | bool | `type: openai` only (including custom Responses endpoints). Default `true`. Set `false` to omit response-ID continuation and replay full history over HTTP/SSE or WebSocket. Keep encrypted reasoning enabled for replay. See [Responses API continuation](/reference/configuration/#responses-api-continuation). |
 | `request_encrypted_reasoning` | bool | `type: openai` only (including custom Responses endpoints). Default `true`. Set `false` to omit the encrypted-reasoning include while keeping `previous_response_id` continuation. Saved/unsolicited reasoning is still replayed, but full-history recovery may lack reasoning state. See [Encrypted reasoning requests](/reference/configuration/#encrypted-reasoning-requests). |
-| `service_tier` | string | Optional Responses API service tier for built-in `openai` and `chatgpt` providers. Use `fast` or `priority` to request fast/priority service where the selected model supports it. Omit the field to send no service tier. |
+| `service_tier` | string | Optional Responses API tier for built-in `openai` and `chatgpt` providers. Use `fast` or `priority` for Fast, or `ultrafast` for ChatGPT models/accounts that advertise it. |
 | `context_window` | int | Override context window size in tokens. For ChatGPT, overrides the shipped context target, capped at the known backend maximum. Also supports self-hosted models not in the built-in token limit tables. |
 | `max_output_tokens` | int | Override maximum output tokens. Same use case as `context_window`. |
 | `no_stream_options` | bool | When `true`, don't send `stream_options` in the request. Use this for servers that reject the field. Default `false`; compatible servers may use it to include usage in streamed responses. Native Ollama uses its own protocol and does not need this flag. |
@@ -804,9 +810,9 @@ providers:
     no_stream_options: true  # this server rejects stream_options
 ```
 
-## Service tiers and fast mode
+## Service tiers: Fast and Ultrafast
 
-Built-in `openai` and `chatgpt` text providers can send the Responses API `service_tier` field. To request fast/priority service for all turns through a provider, set `service_tier` in that provider config:
+Built-in `openai` and `chatgpt` text providers can send the Responses API `service_tier` field. Set it in provider config to request a speed tier by default:
 
 ```yaml
 providers:
@@ -818,10 +824,12 @@ providers:
   chatgpt:
     model: gpt-6.1-sol-medium
     fast_model: gpt-6-luna
-    service_tier: priority  # equivalent to "fast"
+    service_tier: ultrafast  # where the ChatGPT catalog advertises it
 ```
 
-Leave `service_tier` unset to omit the field entirely. Only some models/accounts support fast service; unsupported requests may be ignored or rejected by the provider. In chat, `/fast` toggles the fast service tier for the current session. The status line shows `fast` when it is currently active.
+If the ChatGPT catalog doesn't advertise the requested speed for the selected model, term-llm steps down from Ultrafast to Fast to Standard. An unset `service_tier` sends no tier unless you select one with a model suffix or a runtime control. OpenAI API support depends on the model and account.
+
+In terminal chat, `/fast` and `/ultrafast` replace each other; toggling the active tier again selects Standard. The status line shows the active speed. In web chat, use the runtime popover's **Speed** control (or **Fast** switch on Fast-only models). The model chip shows the active speed, and switching to a slower model preserves your preference so it can be restored when you switch back.
 
 This is different from `fast_model` / optional `fast_provider`, which choose a lightweight model for term-llm control-plane tasks such as summaries or title generation, and for agent configs that use `model: fast`.
 
@@ -1003,7 +1011,7 @@ The implemented adapters expose these native search routes:
 | `anthropic` | Anthropic web search and web fetch tools | Model and endpoint must accept the hosted tools. |
 | `openai`, `chatgpt` | Responses web search | URL reading can still use an external fetch tool. |
 | `xai` | Web and X search | Native search does not combine with ordinary client tool definitions in the same request. |
-| `gemini` | Google Search grounding | Thinking configuration is suppressed when native search or function tools are active in this adapter. |
+| `gemini` | Google Search grounding | Known thinking-level models can send an explicitly selected effort with function tools or Google Search. With no effort selected, tool use does not introduce a thinking level. |
 | `venice` | Venice web search | Independent of the external `search.provider`. |
 | `grok-bin` | Companion CLI search/fetch | Not the same as the `grok` subscription OAuth adapter. |
 | `bedrock` | Advertises the shared Anthropic native-tool path | Do not assume AWS accepts every Anthropic hosted tool/beta. Use external search if the endpoint rejects it. |

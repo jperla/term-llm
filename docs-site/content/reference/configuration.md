@@ -651,7 +651,7 @@ Auto mode is intentionally narrower than yolo:
 - `auto`: Guardian reviews supported unmatched local operations and fails closed on denials/review failures.
 - `yolo`: auto-approve tool actions without prompting (explicit runtime selection only).
 
-Interactive Guardian initialization failure produces one warning and temporarily uses prompt mode; the requested auto policy remains saved so a later resume can retry. Headless auto runtimes fail startup if Guardian cannot initialize. Because ordinary `serve` now uses the auto built-in default, an unconfigured serve launch follows this fail-fast path; use `--approval prompt` or `serve.approval_mode: prompt` to opt into human approval mode instead. Once auto is running, a Guardian denial, contradictory allow, timeout, malformed response, unavailability, or transport failure returns an error to the agent in terminal, web/serve, and headless runtimes. It does not immediately fall through to a human prompt for that action.
+Interactive Guardian initialization failure produces one warning and temporarily uses prompt mode; the requested auto policy remains saved so a later resume can retry. Headless auto runtimes with approval-managed tools fail before executing work if Guardian cannot initialize. Ordinary `serve` uses Auto by default and prepares Guardian per session rather than at daemon startup. A session with no approval-managed tools, including one whose model cannot call tools, does not need Guardian or show approval controls. For tool-enabled sessions, use `--approval prompt` or `serve.approval_mode: prompt` to opt into human approval mode instead. Once auto is running, a Guardian denial, contradictory allow, timeout, malformed response, unavailability, or transport failure returns an error to the agent in terminal, web/serve, and headless runtimes. It does not immediately fall through to a human prompt for that action.
 
 Configure Guardian review with:
 
@@ -1325,7 +1325,7 @@ Completions), `chatgpt`, or `opencode-go`.
 
 ## Provider service tier
 
-Built-in `openai` and `chatgpt` text providers support the Responses API `service_tier` field. Omit `service_tier` to send no service tier. Set it to `fast` (or the API value `priority`) to request fast/priority service for supported models and accounts:
+Built-in `openai` and `chatgpt` text providers support the Responses API `service_tier` field. Set it to `fast` (API value `priority`) or, for ChatGPT, `ultrafast`. With ChatGPT catalog metadata, an unsupported request falls back from Ultrafast to Fast to Standard. Omit the setting to use Standard unless the model selection includes a speed suffix.
 
 ```yaml
 providers:
@@ -1335,10 +1335,10 @@ providers:
 
   chatgpt:
     model: gpt-6.1-sol-medium
-    service_tier: priority
+    service_tier: ultrafast
 ```
 
-In chat mode, `/fast` toggles this service tier for the current session. It does not rewrite your config file.
+In terminal chat, `/fast` and `/ultrafast` change the speed for the current chat without rewriting your config. Ultrafast is only available when the selected model advertises it. Toggling the active tier again returns to Standard.
 
 ## GPT-5.6 advanced Responses controls
 

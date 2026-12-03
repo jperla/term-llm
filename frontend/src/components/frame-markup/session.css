@@ -1,0 +1,118 @@
+/* Loaded with the editing session, not with the media viewer. Keep the original
+   element connected: detaching a paused player or an opaque iframe resets it. */
+[data-frame-markup-hidden]:not(.frame-markup-inline),
+.frame-markup-inline[data-frame-markup-hidden] > :not(.frame-markup-host) {
+  display: none !important;
+}
+
+.frame-markup-host {
+  display: block;
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  color: var(--text);
+  text-align: start;
+}
+
+.frame-markup-inline {
+  position: relative;
+}
+
+.frame-markup-inline:not([data-frame-markup-hidden]) > .frame-markup-host {
+  position: absolute;
+  inset: 0 auto auto 0;
+  z-index: var(--z-local-control);
+}
+
+.frame-markup-inline[data-frame-markup-hidden] {
+  width: 100%;
+  vertical-align: top;
+}
+
+.frame-markup-notice,
+.frame-markup-switch {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding: 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  background: var(--surface);
+  font-size: 0.875rem;
+}
+
+.frame-markup-notice span {
+  flex: 1 1 12rem;
+}
+
+.frame-markup-notice p {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.frame-markup-notice label {
+  position: relative;
+  cursor: pointer;
+}
+
+.frame-markup-notice label:focus-within {
+  outline: 2px solid var(--accent-blue);
+}
+
+.frame-markup-notice input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.html-preview > .frame-markup-host {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* A cooperative preview must retain its original viewport throughout capture. */
+.html-preview > iframe:not([data-frame-markup-hidden]) + .frame-markup-host {
+  position: absolute;
+  inset: auto 0 0;
+}
+
+.lightbox > .frame-markup-host {
+  position: absolute;
+  z-index: var(--z-local-control);
+  width: min(100%, 64rem);
+  max-height: 100%;
+  overflow: auto;
+}
+
+.lightbox:has(> .frame-markup-host) .lightbox-toolbar {
+  display: none;
+}
+
+.lightbox > .frame-markup-host > .frame-markup {
+  margin-inline: auto;
+}
+
+.html-preview > [data-frame-markup-hidden] + .frame-markup-host {
+  container-type: size;
+}
+
+.html-preview .frame-markup {
+  --frame-markup-max-height: max(96px, 100cqh - 6.5rem);
+
+  margin-inline: auto;
+}
+
+.frame-markup-media > .frame-markup-switch {
+  order: -1;
+}
+
+.lightbox-actions > .frame-markup-switch {
+  position: absolute;
+  inset: calc(100% + 0.5rem) 0 auto;
+}

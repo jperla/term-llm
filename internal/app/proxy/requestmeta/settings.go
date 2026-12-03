@@ -20,6 +20,12 @@ func (s *settings) extract(m *Metadata, path, profile, upstream string) {
 		s.messages(m)
 	case "gemini":
 		s.gemini(m, path)
+	case "gemini_interactions":
+		m.Background = s.boolean("background")
+		m.ReasoningEffort = s.enum("generation_config.thinking_level", "minimal", "low", "medium", "high", "xhigh")
+		m.ReasoningSummary = s.enum("generation_config.thinking_summaries", "auto", "none")
+		m.OutputLimit = s.integer("generation_config.max_output_tokens", 0, maxSetting)
+		m.ServiceTier = s.enum("service_tier", "standard", "flex", "priority")
 	case "ollama":
 		s.ollama(m)
 	}
@@ -53,7 +59,7 @@ func (s *settings) responses(m *Metadata, upstream string) {
 	m.ReasoningEffort = s.enum("reasoning.effort", "none", "minimal", "low", "medium", "high", "xhigh", "max")
 	m.ReasoningSummary = s.enum("reasoning.summary", "auto", "concise", "detailed")
 	m.OutputLimit = s.integer("max_output_tokens", 0, maxSetting)
-	m.ServiceTier = s.enum("service_tier", "auto", "default", "flex", "priority", "scale")
+	m.ServiceTier = s.responsesServiceTier()
 	m.Verbosity = s.enum("text.verbosity", "low", "medium", "high")
 	s.sampling(m, "temperature", "top_p", 2)
 	s.openTools(m)
@@ -77,7 +83,7 @@ func (s *settings) chat(m *Metadata, profile string) {
 	} else {
 		m.OutputLimit = s.integer("max_tokens", 0, maxSetting)
 	}
-	m.ServiceTier = s.enum("service_tier", "auto", "default", "flex", "priority", "scale")
+	m.ServiceTier = s.responsesServiceTier()
 	s.sampling(m, "temperature", "top_p", 2)
 	s.openTools(m)
 	if profile != "vllm" {

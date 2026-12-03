@@ -1,7 +1,8 @@
 # Response usage parser
 
-`usagetap` observes response bytes only. It has no networking, credentials,
-pricing, persistence or request-body access, and does not modify forwarded bytes.
+`usagetap` observes response usage and can correlate a Responses WebSocket
+turn with its client request tier. It has no networking, credentials, pricing
+or persistence, and does not modify forwarded bytes.
 
 ```go
 p := usagetap.ForResponse("/v1/responses", "text/event-stream")
@@ -22,11 +23,15 @@ unsupported encoding/compression or lost observability remains unknown.
 
 Absent counts are `UnknownTokens` (`-1`), not zero. `Source` distinguishes reported,
 partial, unknown and not-applicable evidence; reported does not guarantee every
-count exists. OpenAI/Gemini input includes cached tokens; Anthropic input excludes
-its separate cache reads/writes. OpenAI reasoning is included in output; Gemini
-thoughts are separate. Normalize downstream without double-counting. Models and
-tiers are exact upstream assertions, never price guesses. Chat Completions
-`service_tier: null` is an absent optional tier, not a conflicting model identity.
+count exists. OpenAI/Gemini input includes cached tokens; Responses also reports
+some cache writes within the input total. Anthropic input excludes its separate
+cache reads/writes. OpenAI reasoning and Anthropic thinking are
+included in output; Gemini thoughts are separate. Normalize downstream without
+double-counting. An absent or invalid Anthropic thinking breakdown does not
+invalidate billable output. A prior breakdown is not reused if output changes
+without an updated thinking count. Models and tiers are exact upstream
+assertions, never price guesses. In Chat Completions, `service_tier: null` is an
+absent optional tier, not a conflicting model identity.
 
 ## Responses WebSocket turn observer
 
@@ -46,6 +51,15 @@ incomplete. An oversized text message leaves aggregate usage unknown and pending
 incomplete, without stopping forwarding. Only a fresh `response.created` can establish a
 subsequent measurable turn; a terminal or progress event alone cannot. Without a pending turn
 to record the gap, turn observation stops. Invalid framing still disables observation.
+
+`FeedClient` accepts masked client frames and shares the same serialized owner
+as `Feed` and `Finish`. It captures only the allowlisted `response.create`
+service tier and local request time. A single pending create is matched to a
+fresh `response.created` ID. Overlapping unacknowledged creates or an observation
+gap in the framing drop request attribution without changing previously matched
+turns or otherwise valid response usage. An oversized or over-depth client
+message loses metadata for the next creation but does not disable matching once
+that creation has been acknowledged.
 
 ## Venice provider-reported charges
 
@@ -108,3 +122,31 @@ records do not inherit a turn's finish diagnostics. HTTP terminal diagnostic
 uncertainty is monotonic, including usage-free terminals and both cancellation
 spellings; bounded in-memory response identities detect mixed responses without
 exposing IDs or changing established usage accounting.
+
+## Gemini Interactions create responses
+
+`ForHTTPResponse` recognizes `POST /interactions`, `/v1/interactions` and
+`/v1beta/interactions` relative to the configured upstream root. The dedicated
+`gemini_interactions` tap observes synchronous, identity-encoded JSON only. It
+retains a bounded 128 KiB JSON skeleton, eliding strings once they exceed the
+1 KiB string budget. The parser checks UTF-8, escapes, nesting, duplicate keys
+and trailing data, including skipped values. Nesting, elisions, output blocks,
+steps and errors have independent limits. Large media values do not increase
+retained memory. Incomplete or invalid responses publish no usage or status
+assertions; diagnostics are marked partial.
+
+The summary includes documented status, model, available aggregate token
+counters, counts of text and audio outputs, a recognized inline audio MIME type
+and an error count. Inline bytes measure encoded data after JSON unescaping;
+the tap neither decodes media nor retains media, text or error details in its
+snapshot. `audio_blocks` counts all audio blocks of `model_output` steps, including
+URI-only or empty blocks. `inline_audio_bytes` counts only inline data. Tokens are never inferred
+from encoded bytes or synthesized from separate reported counters.
+
+`Usage.LyriaCompleted` is typed completion evidence, not a charge. It requires
+an exact versioned create request on the canonical HTTPS Developer API authority,
+a complete 2xx `completed` response for a recognized Lyria model, absent or
+standard tier, and exactly one model-output audio block with inline data. A
+second audio block makes a single song ambiguous even when only one block has
+inline data. Compatible gateways can expose the summary but cannot attest
+first-party completion.

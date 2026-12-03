@@ -9,6 +9,7 @@ const messageFields = `tools max_tokens temperature top_p service_tier
  tool_choice tool_choice.type tool_choice.disable_parallel_tool_use`
 
 var protocolFields = map[string]map[string]bool{
+	"responses_ws": fieldSet(`type service_tier`),
 	"responses": fieldSet(`model stream tools max_output_tokens service_tier temperature top_p parallel_tool_calls
  reasoning reasoning.effort reasoning.mode reasoning.context reasoning.summary text text.verbosity
  multi_agent multi_agent.enabled multi_agent.max_concurrent_subagents prompt_cache_options prompt_cache_options.mode prompt_cache_options.ttl
@@ -20,6 +21,8 @@ var protocolFields = map[string]map[string]bool{
 	"gemini": fieldSet(`model tools generationConfig generationConfig.thinkingConfig generationConfig.thinkingConfig.thinkingLevel
  generationConfig.thinkingConfig.thinkingBudget generationConfig.maxOutputTokens generationConfig.temperature generationConfig.topP
  toolConfig toolConfig.functionCallingConfig toolConfig.functionCallingConfig.mode`),
+	"gemini_interactions": fieldSet(`model stream background service_tier generation_config generation_config.thinking_level
+ generation_config.thinking_summaries generation_config.max_output_tokens`),
 	"ollama": fieldSet(`model stream tools think options options.num_predict options.temperature options.top_p`),
 }
 

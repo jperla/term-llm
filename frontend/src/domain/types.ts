@@ -37,6 +37,8 @@ export interface Attachment {
   mention?: boolean;
   /** True when the chip is an `@path` reference folded into the message text. */
   reference?: boolean;
+  /** Formatted timestamp context for an annotated video frame. */
+  frameCaption?: string;
   /** Local original bytes, including Blobs restored from draft storage. */
   file?: Blob;
   status?: 'preparing' | 'ready' | 'error';

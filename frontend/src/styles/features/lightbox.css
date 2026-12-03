@@ -64,6 +64,11 @@
   transition: opacity 0.25s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
+/* The source stays visible during capture, but the viewer no longer owns input. */
+.lightbox:has([data-frame-markup-active]) > :not(.frame-markup-host) {
+  pointer-events: none;
+}
+
 .lightbox.active .lightbox-content {
   opacity: 1;
 }

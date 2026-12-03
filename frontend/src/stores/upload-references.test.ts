@@ -23,6 +23,7 @@ const storeWithRefs = () => {
   return store;
 };
 const image = (index: number) => new File(['data'], `photo ${index}.png`, { type: 'image/png' });
+const frameCaption = 'Video frame: flight.webm at 00:03.700 of 00:08.000';
 
 beforeEach(() => {
   localStorage.clear();
@@ -46,7 +47,137 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it.each([
+  ['legacy', 'send'],
+  ['legacy', 'steer'],
+  ['refs', 'send'],
+  ['refs', 'steer'],
+] as const)('orders frame captions with %s attachments on %s', async (protocol, operation) => {
+  const store = storeWithRefs();
+  if (protocol === 'legacy') store.composer.applyAttachmentPolicy(DEFAULT_ATTACHMENT_POLICY);
+  store.endpoints.uploadAttachment = vi.fn(async (_blob, name) =>
+    result(Number(name.match(/\d+/)?.[0])),
+  );
+  store.endpoints.createResponse = vi.fn(async () => new Response('rejected', { status: 400 }));
+  store.endpoints.interrupt = vi.fn(async () => ({}));
+  try {
+    const prompt = 'Describe these frames';
+    const nextCaption = 'Video frame: flight.webm at 00:07.200 of 00:08.000';
+    store.prompt.value = prompt;
+    expect(store.composer.addAttachments([image(0)], frameCaption)).toBe(1);
+    expect(store.composer.addAttachments([image(1)])).toBe(1);
+    expect(store.composer.addAttachments([image(2)], nextCaption)).toBe(1);
+    await vi.waitFor(() =>
+      expect(store.attachments.value.map(({ status }) => status)).toEqual([
+        'ready',
+        'ready',
+        'ready',
+      ]),
+    );
+    expect(store.prompt.value).toBe(prompt);
+    const part = (index: number) =>
+      protocol === 'refs'
+        ? { type: 'input_upload', upload_id: uploadID(index) }
+        : {
+            type: 'input_image',
+            filename: `photo ${index}.png`,
+            image_url: 'data:image/png;base64,ZGF0YQ==',
+            width: 1400,
+            height: 1400,
+          };
+    const expected = [
+      { type: 'input_text', text: frameCaption },
+      part(0),
+      part(1),
+      { type: 'input_text', text: nextCaption },
+      part(2),
+      { type: 'input_text', text: prompt },
+    ];
+    if (operation === 'send') {
+      await store.send();
+      expect(store.endpoints.createResponse).toHaveBeenCalledOnce();
+      expect(vi.mocked(store.endpoints.createResponse).mock.calls[0][0]).toHaveProperty(
+        'input.0.content',
+        expected,
+      );
+      expect(store.prompt.value).toBe(prompt);
+      expect(store.attachments.value.map((attachment) => attachment.frameCaption)).toEqual([
+        frameCaption,
+        undefined,
+        nextCaption,
+      ]);
+    } else {
+      await store.steer(prompt);
+      expect(store.endpoints.interrupt).toHaveBeenCalledOnce();
+      const body = vi.mocked(store.endpoints.interrupt).mock.calls[0][1];
+      expect(body).toHaveProperty('message', prompt);
+      expect(body).toHaveProperty('content', expected);
+    }
+  } finally {
+    store.dispose();
+  }
+});
+
 describe('upload reference attachments', () => {
+  it('keeps an inline selection local when refs become required during preparation', async () => {
+    const store = storeWithRefs();
+    const original = image(0);
+    store.composer.applyAttachmentPolicy(DEFAULT_ATTACHMENT_POLICY);
+    vi.mocked(blobs.blobChecksum).mockImplementationOnce(async () => {
+      store.composer.applyAttachmentPolicy({ ...DEFAULT_ATTACHMENT_POLICY, uploadRefs: true });
+      return 'checksum';
+    });
+    store.endpoints.uploadAttachment = vi.fn(async () => result(0));
+    try {
+      store.addAttachments([original]);
+      await vi.waitFor(() => expect(store.attachments.value[0]?.status).toBe('error'));
+      const attachment = store.attachments.value[0];
+      expect(attachment.error).toMatch(/retry/i);
+      expect(attachment.file).toBe(original);
+      expect(attachment.blobRef).toBe(attachment.id);
+      expect(store.endpoints.uploadAttachment).not.toHaveBeenCalled();
+      store.retryAttachment(attachment.id);
+      await vi.waitFor(() => expect(store.attachments.value[0]?.status).toBe('ready'));
+      expect(vi.mocked(store.endpoints.uploadAttachment).mock.calls[0][0]).toBe(original);
+      await expect(store.attachmentInput(store.attachments.value[0])).resolves.toEqual({
+        type: 'input_upload',
+        upload_id: uploadID(0),
+      });
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('uses the originals inline when refs turn off with transfers active and queued', async () => {
+    const store = storeWithRefs();
+    let reject!: (error: Error) => void;
+    const transfer = new Promise<ReturnType<typeof result>>((_, fail) => {
+      reject = fail;
+    });
+    store.endpoints.uploadAttachment = vi.fn(() => transfer);
+    try {
+      store.addAttachments([image(0), image(1), image(2)]);
+      await vi.waitFor(() => {
+        expect(store.endpoints.uploadAttachment).toHaveBeenCalledTimes(2);
+        expect(store.attachments.value.every((a) => a.blobRef)).toBe(true);
+      });
+      store.composer.applyAttachmentPolicy(DEFAULT_ATTACHMENT_POLICY);
+      reject(new Error('upload no longer supported'));
+      await vi.waitFor(() =>
+        expect(store.attachments.value.map((a) => a.status)).toEqual(['ready', 'ready', 'ready']),
+      );
+      expect(store.endpoints.uploadAttachment).toHaveBeenCalledTimes(2);
+      for (const attachment of store.attachments.value) {
+        await expect(store.attachmentInput(attachment)).resolves.toMatchObject({
+          type: 'input_image',
+          image_url: 'data:image/png;base64,ZGF0YQ==',
+        });
+      }
+    } finally {
+      store.dispose();
+    }
+  });
+
   it('uploads six originals with only two in flight, progress until finalization, and sends ordered refs without base64', async () => {
     const store = storeWithRefs();
     const base64 = vi.spyOn(blobs, 'blobToDataURL');
@@ -221,6 +352,37 @@ describe('upload reference attachments', () => {
     }
   });
 
+  it.each(['removal', 'session switch'])('skips preparation after immediate %s', async (change) => {
+    const store = storeWithRefs();
+    store.endpoints.uploadAttachment = vi.fn(async () => result(1));
+    try {
+      expect(store.composer.addAttachments([image(0)])).toBe(1);
+      const attachment = store.attachments.value[0];
+      expect(attachment).toMatchObject({ status: 'preparing', draftId: 's1' });
+      if (change === 'removal') {
+        store.removeAttachment(attachment.id);
+      } else {
+        store.activeSessionId.value = 's2';
+        store.composer.restore('s2', 'session');
+      }
+
+      expect(store.composer.addAttachments([image(1)])).toBe(1);
+      await vi.waitFor(() =>
+        expect(store.attachments.value).toEqual([
+          expect.objectContaining({ name: 'photo 1.png', status: 'ready', uploadId: uploadID(1) }),
+        ]),
+      );
+      expect(URL.createObjectURL).toHaveBeenCalledOnce();
+      expect(store.endpoints.uploadAttachment).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Blob),
+        'photo 1.png',
+        expect.any(Object),
+      );
+    } finally {
+      store.dispose();
+    }
+  });
+
   it('aborts removal and never starts a removed queued upload', async () => {
     const store = storeWithRefs();
     const started: Array<{ name: string; signal: AbortSignal }> = [];
@@ -268,15 +430,27 @@ describe('upload reference attachments', () => {
       if (filename.includes('1')) throw new Error('upload failed');
       return result(0);
     });
-    first.addAttachments([image(0), image(1)]);
+    first.addAttachments([image(0)]);
+    first.composer.addAttachments([image(1)], frameCaption);
     await vi.waitFor(() =>
       expect(first.attachments.value.map((entry) => entry.status)).toEqual(['ready', 'error']),
     );
+    expect(readDrafts(localStorage, first.keys.draftMessages)[0]).toMatchObject({
+      content: '',
+      attachments: [{ name: 'photo 0.png' }, { name: 'photo 1.png', frameCaption }],
+    });
     const ids = first.attachments.value.map((entry) => entry.id);
     first.dispose();
     const restored = storeWithRefs();
     restored.endpoints.uploadAttachment = vi.fn(async () => result(1));
     try {
+      // A tighter limit prevents the failed attachment's original from being
+      // loaded on restore. Relaxing it lets Retry reopen the saved bytes.
+      restored.composer.applyAttachmentPolicy({
+        ...DEFAULT_ATTACHMENT_POLICY,
+        uploadRefs: true,
+        maxCount: 1,
+      });
       restored.composer.restore('s1', 'session');
       await vi.waitFor(() =>
         expect(restored.attachments.value.map((entry) => entry.status)).toEqual(['ready', 'error']),
@@ -285,10 +459,15 @@ describe('upload reference attachments', () => {
       expect(restored.attachments.value[0].file?.size).toBe(4);
       expect(restored.attachments.value[0].file?.type).toBe('image/png');
       expect(restored.endpoints.uploadAttachment).not.toHaveBeenCalled();
-      expect(restored.attachments.value[1].file).toMatchObject({ size: 4, type: 'image/png' });
+      expect(restored.attachments.value[1].file).toBeUndefined();
+      restored.composer.applyAttachmentPolicy({ ...DEFAULT_ATTACHMENT_POLICY, uploadRefs: true });
       restored.retryAttachment(ids[1]);
       await vi.waitFor(() =>
-        expect(restored.attachments.value[1]).toMatchObject({ status: 'ready', error: '' }),
+        expect(restored.attachments.value[1]).toMatchObject({
+          status: 'ready',
+          error: '',
+          frameCaption,
+        }),
       );
       expect(restored.attachments.value.map((entry) => entry.id)).toEqual(ids);
       expect(restored.attachments.value.map((entry) => entry.uploadId)).toEqual([
@@ -301,6 +480,17 @@ describe('upload reference attachments', () => {
         type: 'image/png',
       });
       restored.removeAttachment(ids[1]);
+      expect(restored.attachments.value).toHaveLength(1);
+      expect(readDrafts(localStorage, restored.keys.draftMessages)[0].attachments).toEqual([
+        expect.objectContaining({ id: ids[0] }),
+      ]);
+      restored.endpoints.createResponse = vi.fn(
+        async () => new Response('rejected', { status: 400 }),
+      );
+      await restored.send();
+      expect(vi.mocked(restored.endpoints.createResponse).mock.calls[0][0]).toMatchObject({
+        input: [{ content: [{ type: 'input_upload', upload_id: uploadID(0) }] }],
+      });
       restored.composer.releaseResources(restored.attachments.value, true);
       expect(sweep).not.toHaveBeenCalled();
       expect(removeBlob).not.toHaveBeenCalled();

@@ -61,6 +61,15 @@ describe('OverlayManager', () => {
     expect((document.getElementById('toastRegion') as HTMLElement).inert).toBe(false);
   });
 
+  it('can release without stealing focus from a caller-owned destination', () => {
+    const manager = new OverlayManager();
+    const trigger = document.getElementById('trigger') as HTMLButtonElement;
+    const token = manager.acquire(trigger);
+    manager.release(token, { restoreFocus: false });
+    expect((document.getElementById('appShell') as HTMLElement).inert).toBe(false);
+    expect(document.activeElement).not.toBe(trigger);
+  });
+
   it('does not restore focus to a detached trigger', () => {
     const manager = new OverlayManager();
     const trigger = document.getElementById('trigger') as HTMLButtonElement;

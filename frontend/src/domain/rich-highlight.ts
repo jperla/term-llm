@@ -187,3 +187,19 @@ export function highlightDiffLine(source: string, language: string): string {
   }
 }
 export { highlight };
+
+export function decorateCode(
+  root: HTMLElement,
+  highlightLanguage: (block: HTMLElement) => string,
+): void {
+  root.querySelectorAll<HTMLElement>('pre code').forEach((block) => {
+    if (block.dataset.highlighted) return;
+    const language = highlightLanguage(block);
+    // Never auto-detect unlabelled code or spend highlighting work on huge blocks.
+    if (!language || !highlight.getLanguage(language)) {
+      block.dataset.highlighted = 'yes';
+      return;
+    }
+    highlight.highlightElement(block);
+  });
+}

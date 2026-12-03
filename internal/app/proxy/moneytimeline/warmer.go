@@ -40,8 +40,8 @@ func Backfill(ctx context.Context, path string) {
 		if err == nil && w != nil {
 			var longest time.Duration
 			longest, err = w.Persist(ctx, db)
-			if err == nil && longest > 50*time.Millisecond {
-				log.Printf("proxy: timeline warmer exceeded 50ms transaction budget: %s", longest)
+			if err == nil && longest > warmerTxBudget {
+				log.Printf("proxy: timeline warmer exceeded %s transaction budget: %s", warmerTxBudget, longest)
 				delay = time.Second
 			} else {
 				delay = time.Millisecond // Yield even when migrating an entire ledger.
@@ -201,12 +201,20 @@ func (w *StagedSlot) addUnits(key identity, a *Aggregate, projection int) {
 
 const writeChunk = 64
 const placeUnit = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+const warmerTxBudget = 50 * time.Millisecond
 
 // Persist replaces a slot in bounded transactions. Large slots remain dirty
 // throughout all chunks, so readers never see incomplete rollups. Each chunk
-// rechecks the snapshot revision before touching derived data. Returns the
-// longest write transaction, including COMMIT, for the performance harness.
+// rechecks the snapshot revision before touching derived data, bounds its
+// pre-commit statements to warmerTxBudget (WithImmediateMigrationTx lets COMMIT
+// finish once the callback succeeds before the deadline), and returns the
+// longest end-to-end write transaction, including COMMIT, for Backfill backoff
+// and the performance harness.
 func (w *StagedSlot) Persist(ctx context.Context, db *sql.DB) (time.Duration, error) {
+	return w.persist(ctx, db, warmerTxBudget)
+}
+
+func (w *StagedSlot) persist(ctx context.Context, db *sql.DB, txBudget time.Duration) (time.Duration, error) {
 	var longest time.Duration
 	cleanup := true
 	for offset := 0; ; {
@@ -217,7 +225,10 @@ func (w *StagedSlot) Persist(ctx context.Context, db *sql.DB) (time.Duration, er
 			args = unit.args(args, w.slot)
 		}
 		query := "INSERT OR REPLACE INTO money_rollup VALUES " + strings.TrimSuffix(strings.Repeat(placeUnit+",", end-offset), ",")
-		txnCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		txnCtx, cancel := ctx, func() {}
+		if txBudget > 0 {
+			txnCtx, cancel = context.WithTimeout(ctx, txBudget)
+		}
 		start := time.Now()
 		var done, stale bool
 		err := sqliteutil.WithImmediateMigrationTx(txnCtx, db, func(tx sqliteutil.Executor) error {

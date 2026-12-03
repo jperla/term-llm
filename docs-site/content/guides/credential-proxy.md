@@ -197,6 +197,12 @@ If you also use a [top-level `proxy:` block](#using-term-llm-as-a-client), list
 only the other providers there (for example, `providers: [chatgpt, venice]`).
 Do not list `claude-bin` in both places.
 
+`term-llm models -p claude-bin` combines the Claude Code picker with the shared
+subscription's `/v1/models` catalog, which can differ from what `/model` shows
+in a local Claude Code login. If the route has a custom request allowlist,
+include `GET =/v1/models` for the full catalog and `GET =/api/claude_cli/bootstrap`
+so Claude Code can load its account-specific picker options.
+
 ```sh
 term-llm proxy run claude
 term-llm proxy run claude -- --resume
@@ -804,6 +810,18 @@ prices. `TERM_LLM_OFFLINE` disables background refresh. Price details show the
 source and retrieval date. Missing rates/counts stay unknown; no fuzzy matching,
 automatic FX or invented invoice charges.
 
+For account-backed ChatGPT plans, the API-equivalent estimate uses the exact
+response model and the service tier requested by the client. The ChatGPT
+backend can report `default` even on Fast (`priority` or `fast`) and Ultrafast
+requests. On the public OpenAI API, the proxy uses the tier reported in the
+response instead, so a Fast request processed as Standard gets Standard rates.
+OpenAI speed estimates use dated rates for the exact model and context length;
+GPT‑6.2 Ultrafast switches from promotional to list rates on March 1, 2027
+(Pacific time), based on when the request started. If the requested tier cannot
+be determined or a matching tariff is unavailable, the ChatGPT comparison
+stays unpriced. If a cache-write premium cannot be fully measured, a speed
+estimate may be shown as a lower bound.
+
 For account-backed Grok plans, a standard versioned Build response such as
 `grok-4.7-build` can use the matching public API model (`xai/grok-4.7`) for its
 API-equivalent estimate. Fast variants require their own published rates; they
@@ -825,6 +843,13 @@ or price entry is needed. On pay-as-you-go routes, the proxy records
 estimate, not a confirmed charge. Missing or invalid amounts, streamed search
 responses, and previously recorded requests aren’t priced by this integration.
 Set `usage: off` to disable observation.
+
+For Gemini Developer API routes, enable `usage: auto` to observe synchronous
+`POST /interactions` JSON requests. On pay-as-you-go routes to Google's official
+API, a completed Lyria response with an exact priced model and one inline audio
+output gets a dated **per-song estimate**, not a reported charge. The proxy never
+uses Interactions token counts to infer a price. Incomplete, ambiguous and
+unsupported responses get no estimate; old requests are not repriced.
 
 Subscription activity is valued at the API rate when a stored **API-equivalent
 estimate** is available. The Home Cost graph includes these estimates and shows
@@ -887,13 +912,17 @@ and requested effort when observed. Open a request to see **Requested** settings
 (model, thinking/budget, output cap, sampling and supported tool/cache controls),
 **Response** facts (served model/tier, finite finish reasons and usage), and the
 request metadata. These sections are immediately visible; raw payload capture
-retains its separate explicit access controls.
+retains its separate explicit access controls. The Gemini Interactions summary
+shows interaction status, output block counts, and inline audio MIME type and
+encoded size when observed. It omits the audio, lyrics and error message text,
+and is available even when raw capture is off.
 
 Request settings are passively extracted only from recognized HTTP JSON inference
 bodies within a 1 MiB/depth-64 budget, without extra provider calls or tokenization.
 Unsupported/encoded/oversized/partial bodies and old history are not evidence of
 provider defaults. Zero and false remain explicit values. Settings never supply
-pricing inputs or replace the served model. Metadata history/export includes no
+pricing identity or replace the served model; a conflicting observed model or
+service tier can rule out a Lyria estimate. Metadata history/export includes no
 new prompts, bodies, tool names/schemas, cache keys, or upstream identifiers.
 
 Thinking is included in OpenAI output counts, but additional to Gemini candidate
@@ -1250,8 +1279,11 @@ Defaults are **4 MiB per body/WebSocket direction**, **2,560 MiB (2.5 GiB) archi
 or count limit would be exceeded, the proxy removes the oldest inactive captures
 first, including captures kept across restarts. In-flight captures are never
 removed. If there is still not enough room, capture can be skipped or truncated
-without interrupting proxy traffic. The request ledger is unaffected. Disable
-capture after debugging. Restart without `--debug-payload-dir` to leave startup
+without interrupting proxy traffic. The request ledger is unaffected. The raw
+preview reads at most 64 KiB per page and indicates separately when a capture
+lost the tail. For a one-off larger capture, use `--debug-payload-max-bytes
+8388608` (8 MiB per body or direction); this does not restore data omitted from
+an existing capture. Disable capture after debugging. Restart without `--debug-payload-dir` to leave startup
 capture off.
 
 ### What is and is not verified

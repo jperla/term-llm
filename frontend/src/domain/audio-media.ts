@@ -32,26 +32,6 @@ export function audioMediaHTML(media: AudioMediaDescriptor): string {
   return `<span class="audio-media-card"><span class="audio-media-title">${escapeHTML(card.title)}</span>${card.name ? `<span class="audio-media-name">${escapeHTML(card.name)}</span>` : ''}${card.caption ? `<span class="audio-media-caption">${escapeHTML(card.caption)}</span>` : ''}<audio src="${escapeHTML(card.url)}" controls preload="metadata" aria-label="${escapeHTML(card.title)}" title="${escapeHTML(card.title)}"></audio><span class="audio-media-error" role="status" hidden>This recording could not be played. Download the audio to listen in another player.</span><a class="audio-media-download" href="${escapeHTML(card.downloadURL || card.url)}" download="${escapeHTML(card.downloadName)}">Download audio</a></span>`;
 }
 
-/** Move matching cards into a new render without resetting native playback/seek state. */
-export function preserveAudioMediaCards(previous: HTMLElement, prepared: HTMLElement): void {
-  const players = (root: HTMLElement) =>
-    root.querySelectorAll<HTMLAudioElement>('.audio-media-card audio');
-  const existing = new Map<string, HTMLAudioElement[]>();
-  for (const player of players(previous)) {
-    const matches = existing.get(player.src) || [];
-    matches.push(player);
-    existing.set(player.src, matches);
-  }
-  // Match source + occurrence, then check the label. Repeated references must not
-  // all steal the first player's state, nor inherit state from a different label.
-  for (const player of players(prepared)) {
-    const match = existing.get(player.src)?.shift();
-    if (!match || match.getAttribute('aria-label') !== player.getAttribute('aria-label')) continue;
-    const card = match.closest('.audio-media-card');
-    if (card) player.closest('.audio-media-card')?.replaceWith(card);
-  }
-}
-
 export function showAudioMediaError(player: HTMLAudioElement): void {
   const status = player
     .closest('.audio-media-card')

@@ -1103,9 +1103,74 @@
   margin: 0.5rem 0 0;
 }
 
+/* Keep the pencil separate from image zoom. */
+.frame-markup-media:has(> .frame-markup-pencil) {
+  display: inline-flex;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: end;
+  gap: 0.35rem;
+}
+
+.frame-markup-media > .frame-markup-pencil {
+  order: -1;
+}
+
+.frame-markup-pencil {
+  background: transparent;
+  border-color: transparent;
+}
+
 .markdown-body img,
 .markdown-body video {
   max-width: 100%;
   border-radius: var(--radius-md);
   margin: 0.5rem 0;
+}
+
+.inline-video-media[data-frame-markup-reference] {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: start;
+  max-width: 100%;
+  vertical-align: top;
+}
+
+.inline-video-media[data-frame-markup-reference] > video {
+  margin-bottom: 0.125rem;
+}
+
+.video-file-feedback {
+  align-self: center;
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  line-height: 1.3;
+}
+
+.video-file-feedback:empty {
+  display: none;
+}
+
+.inline-video-actions {
+  max-width: 100%;
+  display: flex;
+  align-self: end;
+  gap: 0.125rem;
+}
+
+/* icon-btn supplies the focus outline, icon sizing, and 44px coarse targets. */
+.inline-video-actions > .icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+  text-decoration: none;
+}
+
+.inline-video-actions > .icon-btn:hover,
+.inline-video-actions > .icon-btn:focus-visible {
+  background: var(--surface-2);
+  color: var(--text);
 }

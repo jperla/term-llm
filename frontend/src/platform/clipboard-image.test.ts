@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { copyImage } from './clipboard';
+import { copyImage } from './clipboard-image';
 
 class ImageClipboardItem {
   constructor(readonly data: Record<string, Promise<Blob>>) {}

@@ -17,11 +17,20 @@ import { Markdown } from './Markdown';
 import { codeModeDisplayTool, isCodeModeTool } from '../domain/code-mode';
 import { AudioMedia } from './AudioMedia';
 import { useAttachmentPreview } from './useAttachmentPreview';
-import { isDocumentMedia, trustedPublishedMediaURL } from '../domain/published-media';
-import { bindTranscriptMedia, openMediaGallery } from './transcript-media';
+import {
+  bindTranscriptMedia,
+  canMarkMedia,
+  editingInlineMedia,
+  gallerySource,
+  isMarkableMediaURL,
+  mediaWindowLimit,
+  mountToolImageMarkup,
+  openMediaGallery,
+  publishedMediaURL,
+} from './transcript-media';
 import { lazyComponent } from './lazyComponent';
 import { Icon, type IconName } from './Icon';
-import { attachmentIconName, formatAttachmentSize } from '../domain/attachments';
+import { formatAttachmentSize } from '../domain/attachments';
 import { copyText } from '../platform/clipboard';
 import { rebaseHubAssetURL } from '../app/config';
 import type { MarkdownMediaResolver } from '../domain/markdown';
@@ -50,19 +59,6 @@ export const NewChatControls = lazyComponent(() =>
 const CodeModeScript = lazyComponent(() =>
   import('./CodeModeScript').then((module) => module.CodeModeScript),
 );
-
-function publishedMediaURL(store: AppStore, value: string, type: string): string {
-  const url = rebaseHubAssetURL(store.config, value);
-  if (!isDocumentMedia(type)) return trustedPublishedMediaURL(url);
-  // Preview documents must be on this chat's media route, not just any
-  // same-origin mount ending in a plausible asset name.
-  if (!trustedPublishedMediaURL(url, type)) return '';
-  const parsed = new URL(url, location.href);
-  const mount = store.config.prefix.replace(/\/$/, '');
-  return parsed.pathname.slice(0, parsed.pathname.lastIndexOf('/')) === `${mount}/media`
-    ? parsed.href
-    : '';
-}
 
 // Argument layout and formatting are only needed inside expanded tool cards.
 export const ToolArguments = lazyComponent(() =>
@@ -301,23 +297,29 @@ function OrderedToolOutput({ tool }: { tool: ToolCall }) {
 
 function LegacyToolImages({ tool }: { tool: ToolCall }) {
   const store = useStore();
+  const canMark = canMarkMedia(store);
   if (!tool.images?.length) return null;
   return (
     <div class="tool-legacy-images">
       {tool.images.map((raw) => {
         const src = rebaseHubAssetURL(store.config, raw);
+        const name = `${tool.name} output`;
+        const markable = tool.status === 'done' && isMarkableMediaURL(src);
         return (
-          <button
-            class="message-image-button"
-            type="button"
+          <span
+            class="frame-markup-media"
             key={src}
-            data-lightbox-src={src}
-            data-lightbox-type="image"
-            data-lightbox-name={`${tool.name} output`}
-            onClick={() => openMediaGallery(store, src, 'image')}
+            ref={(node) => mountToolImageMarkup(store, node, name, canMark && markable)}
           >
-            <img src={src} alt={`${tool.name} output`} loading="lazy" />
-          </button>
+            <button
+              class="message-image-button"
+              type="button"
+              ref={(node) => gallerySource(node, src, 'image', name, markable)}
+              onClick={() => openMediaGallery(store, src, 'image')}
+            >
+              <img src={src} alt={name} loading="lazy" />
+            </button>
+          </span>
         );
       })}
     </div>
@@ -713,7 +715,8 @@ const Tool = memo(function Tool({
                 value={String(tool.subagent.output)}
                 className="subagent-result markdown-body"
                 resolveMedia={resolveMedia}
-                onMedia={(source, type) => openMediaGallery(store, source, type)}
+                streaming={tool.status === 'running'}
+                onMedia={(source, type, name) => openMediaGallery(store, source, type, name)}
               />
             )}
             {failureReason && (
@@ -845,6 +848,20 @@ function ToolGroup({
   );
 }
 
+// Keep file links and their geometry available immediately. Only file-specific
+// decoration needs the MIME/extension tables, not text or inline media playback.
+const genericFileGlyph = <Icon name="file" class="message-file-icon" />;
+type FileGlyphProps = Pick<Attachment, 'type' | 'name'>;
+const FileGlyph = lazyComponent<FileGlyphProps>(
+  () =>
+    import('../domain/attachment-icons')
+      .then(({ attachmentIconName }) => ({ type, name }: FileGlyphProps) => (
+        <Icon name={attachmentIconName(type, name)} class="message-file-icon" />
+      ))
+      .catch(() => () => genericFileGlyph),
+  genericFileGlyph,
+);
+
 function FileChip({
   name,
   type,
@@ -873,7 +890,7 @@ function FileChip({
     );
   const body = (
     <>
-      <Icon name={attachmentIconName(type, name)} class="message-file-icon" />
+      <FileGlyph type={type} name={name} />
       {name}
       {label && (
         <span class="message-file-size" aria-hidden="true">
@@ -933,9 +950,7 @@ function MessageAttachment({ attachment }: { attachment: Attachment }) {
       <button
         class="message-image-button"
         type="button"
-        data-lightbox-src={src}
-        data-lightbox-type="image"
-        data-lightbox-name={attachment.name}
+        ref={(node) => gallerySource(node, src, 'image', attachment.name)}
         onClick={() => {
           openMediaGallery(store, src, 'image');
         }}
@@ -954,9 +969,7 @@ function MessageAttachment({ attachment }: { attachment: Attachment }) {
       <button
         class="message-image-button"
         type="button"
-        data-lightbox-src={src}
-        data-lightbox-type="video"
-        data-lightbox-name={attachment.name}
+        ref={(node) => gallerySource(node, src, 'video', attachment.name)}
         onClick={() => {
           openMediaGallery(store, src, 'video');
         }}
@@ -1194,8 +1207,8 @@ const MessageRow = memo(function MessageRow({
     (value: string) => rebaseHubAssetURL(store.config, value),
     [store.config],
   );
-  const media = (src: string, type: 'image' | 'video') => {
-    if (!streaming) openMediaGallery(store, src, type);
+  const media = (src: string, type: 'image' | 'video', name?: string) => {
+    if (!streaming) openMediaGallery(store, src, type, name);
   };
   if (message.role === 'reasoning') return <ThoughtRow message={message} live={streaming} />;
   if (message.role === 'tool-group')
@@ -1469,9 +1482,23 @@ export function Transcript() {
     media: mediaByReference,
     bylines,
   } = useMemo(() => index(messages), [index, messages]);
+  const editingInline = editingInlineMedia(store);
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    if (!editingInline || !el) return;
+    // Opening a local editor is a reading gesture, not new transcript output.
+    // Drop the old pin before the capture/editor resizes the message. Don't
+    // replay scrollTop on close: the reader may have moved in the meantime.
+    stickToTail.current = false;
+    programmaticScrollTops.current = [];
+    return () => {
+      stickToTail.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+    };
+  }, [editingInline]);
+  const mediaLimit = mediaWindowLimit(store, messages, turnLimit);
   const runs = useMemo(
-    () => windowTranscript(messages, turnLimit, nearTail),
-    [messages, turnLimit, nearTail],
+    () => windowTranscript(messages, mediaLimit, nearTail),
+    [messages, mediaLimit, nearTail],
   );
   const localGap = runs.find((run) => run.type === 'gap');
   const olderAnchors = store.activeSession.value?.olderTranscriptAnchors;

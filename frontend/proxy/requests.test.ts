@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, getByLabelText, getByRole, waitFor } from '@testing-library/preact';
-import { ProxyClient, type ProxyRequest, type ProxyState } from '../src/api/proxy-client';
+import {
+  ProxyAPIError,
+  ProxyClient,
+  type ProxyRequest,
+  type ProxyState,
+} from '../src/api/proxy-client';
 import { mountProxy } from './app';
 import { requestDetail as renderRequestDetail, requestPageNumbers } from './requests';
 
@@ -478,6 +483,106 @@ function detailValues(root: HTMLElement): Record<string, string | null> {
     ]),
   );
 }
+describe('Gemini Interactions request details', () => {
+  it('shows the structured response and dated per-song estimate without raw capture', async () => {
+    const { root, api, requests } = setup(1);
+    const request: ProxyRequest = {
+      ...record(1),
+      path: '/v1beta/interactions',
+      received: 5_800_400,
+      request_meta: { state: 'observed', protocol: 'gemini_interactions', model: 'lyria-3.5' },
+      response_meta: {
+        state: 'observed',
+        status: 'completed',
+        interaction: {
+          text_blocks: 1,
+          audio_blocks: 1,
+          audio_mime_type: 'audio/mpeg',
+          inline_audio_bytes: 5_800_000,
+        },
+      },
+      usage: { protocol: 'gemini_interactions', usage: { model: 'lyria-3.5', source: 'unknown' } },
+      money: {
+        billing: 'pay_as_you_go',
+        kind: 'estimated',
+        amount_micros: 80_000,
+        currency: 'USD',
+        asof: '2026-12-01',
+        source: 'Google Gemini API pricing',
+        unit_price: { unit: 'song', quantity: 1, amount_micros: 80_000 },
+      },
+    };
+    vi.spyOn(api, 'debugCapture').mockRejectedValue(new ProxyAPIError(404, 'Not found'));
+    const preview = vi.spyOn(api, 'debugFile');
+    requests.mockResolvedValueOnce({ requests: [request], next: 0, total: 1, page: 1 });
+    await ready(root);
+    expect(root.querySelector('.request-output')).toHaveAttribute(
+      'title',
+      `Bytes out (received from upstream): ${request.received.toLocaleString()} bytes`,
+    );
+    fireEvent.click(getByRole(root, 'button', { name: 'POST /v1beta/interactions' }));
+    const detail = root.querySelector<HTMLElement>('.request-detail')!;
+    await waitFor(() => expect(detail).toHaveTextContent('No raw payload capture'));
+    expect(preview).not.toHaveBeenCalled();
+    expect(detailValues(detailGroup(detail, 'Requested')).Model).toBe('lyria-3.5');
+    expect(detailValues(detailGroup(detail, 'Response'))).toMatchObject({
+      'Interaction status': 'completed',
+      'Served model': 'lyria-3.5',
+      Usage: 'Not reported · transfer sizes are bytes',
+      'Text blocks': '1',
+      'Audio blocks': '1',
+      Media: 'Inline audio omitted · audio/mpeg · 5.8 MB encoded',
+      'Estimated unit price': 'US$0.08 / song',
+    });
+    expect(detailValues(detail)).toMatchObject({
+      'HTTP status': '200',
+      'Bytes received upstream': '~5.8M',
+      'Price state': 'Estimated · 1 song · not a provider charge',
+      'Price date': '2026-12-01',
+      'Price source': 'Google Gemini API pricing',
+    });
+    expect(detail.querySelector('.request-tokens')).toBeNull();
+  });
+
+  it('preserves reported zero tokens, absent served identity, and failure despite HTTP success', async () => {
+    const { root, requests } = setup(1);
+    const request: ProxyRequest = {
+      ...record(1),
+      request_meta: { state: 'observed', protocol: 'gemini_interactions', model: 'lyria-3.5' },
+      response_meta: { state: 'observed', status: 'failed', interaction: { error_count: 1 } },
+      usage: {
+        protocol: 'gemini_interactions',
+        usage: { source: 'reported', input: 0, output: -1, total: 0 },
+      },
+      money: { billing: 'pay_as_you_go', kind: 'unpriced', reason: 'The interaction failed.' },
+    };
+    requests.mockResolvedValueOnce({ requests: [request], next: 0, total: 1, page: 1 });
+    await ready(root);
+    expect(root.querySelector('.request-input')).toHaveAttribute(
+      'title',
+      'Reported input tokens: 0',
+    );
+    expect(root.querySelector('.request-output')).toHaveTextContent('—');
+    const detail = requestDetail(request);
+    expect(detailValues(detailGroup(detail, 'Response'))).toMatchObject({
+      'Interaction status': 'failed',
+      'Served model': 'Not reported',
+      Usage: 'Reported tokens',
+      'Provider errors': '1',
+      Price: '—',
+    });
+    expect(detailValues(detail)).toMatchObject({
+      'HTTP status': '200',
+      Input: '0',
+      Output: 'Not reported',
+      'Total tokens': '0',
+      'Price reason': 'The interaction failed.',
+    });
+    expect(detail).not.toHaveTextContent('Inline audio omitted');
+    expect(detail).not.toHaveTextContent('Estimated · 1 song');
+  });
+});
+
 describe('provider-reported request usage', () => {
   it('shows the endpoint and compact transfer sizes when model and tokens are unavailable', async () => {
     const { root, requests } = setup(1);
@@ -984,6 +1089,93 @@ describe('Responses WebSocket turns', () => {
 });
 
 describe('compact request ledger', () => {
+  it.each([
+    ['priority', 'reported', 'fast', 'Fast service tier (reported by provider)'],
+    ['ultrafast', 'requested', 'ultrafast', 'Ultrafast service tier (requested)'],
+  ] as const)(
+    'shows the %s tier on the shared desktop and compact model line',
+    async (tier, source, label, title) => {
+      const { root, requests } = setup(1);
+      requests.mockResolvedValueOnce({
+        requests: [
+          {
+            ...record(1),
+            speed_tier: tier,
+            speed_tier_source: source,
+            usage: {
+              protocol: 'responses',
+              usage: { model: 'gpt-6.2-sol', input: 100, output: 20 },
+            },
+          },
+        ],
+        total: 1,
+        next: 0,
+        page: 1,
+      });
+      await ready(root);
+      const row = root.querySelector<HTMLElement>('.request-row')!;
+      const open = getByRole(row, 'button', { name: 'POST /request-1' });
+      const badge = open.querySelector('.request-model-label + .request-speed-badge');
+      expect(badge).toHaveTextContent(new RegExp(`^${label}$`));
+      expect(badge).toHaveAttribute('title', title);
+      expect(badge).toHaveAttribute('aria-hidden', 'true');
+      expect(open).toHaveAccessibleDescription(`gpt-6.2-sol ${title}`);
+      expect(open.parentElement).toHaveClass('request-model');
+      expect(row.querySelector('.request-compact-facts')).not.toContainElement(
+        badge as HTMLElement,
+      );
+      expect(row.querySelectorAll('.request-speed-badge')).toHaveLength(1);
+    },
+  );
+  it.each(['standard', 'default', 'auto', 'flex', 'none', ''])(
+    'does not infer a badge from raw %s response or requested priority',
+    async (tier) => {
+      const { root, requests } = setup(1);
+      requests.mockResolvedValueOnce({
+        requests: [
+          {
+            ...record(1),
+            request_meta: { state: 'observed', service_tier: 'priority' },
+            usage: { protocol: 'responses', usage: { model: 'gpt-6.2-sol', tier } },
+          },
+        ],
+        total: 1,
+        next: 0,
+        page: 1,
+      });
+      await ready(root);
+      expect(root.querySelector('.request-speed-badge')).toBeNull();
+      expect(getByRole(root, 'button', { name: 'POST /request-1' })).toHaveAccessibleDescription(
+        'gpt-6.2-sol',
+      );
+    },
+  );
+  it('keeps tier evidence on each expanded repeated request', async () => {
+    const { root, requests } = setup(2);
+    requests.mockResolvedValueOnce({
+      requests: [2, 1].map((seq) => ({
+        ...record(seq),
+        path: '/responses',
+        status: 400,
+        outcome: 'http_error',
+        request_meta: { state: 'observed', model: 'gpt-6.2-sol' },
+        speed_tier: 'priority',
+        speed_tier_source: 'reported',
+      })),
+      total: 2,
+      next: 0,
+      page: 1,
+    });
+    await ready(root);
+    fireEvent.click(getByRole(root, 'button', { name: 'Expand 2 repeated requests' }));
+    const group = root.querySelector<HTMLElement>('.request-group-rows')!;
+    expect(group.querySelectorAll('.request-model-label + .request-speed-badge')).toHaveLength(2);
+    for (const child of group.querySelectorAll('.request-open')) {
+      expect(child).toHaveAccessibleDescription(
+        'gpt-6.2-sol Fast service tier (reported by provider)',
+      );
+    }
+  });
   it('renders the shared desktop cells and mobile usage without raw technical noise', async () => {
     const { root, requests } = setup(1);
     requests.mockResolvedValueOnce({
@@ -1197,7 +1389,24 @@ describe('compact request ledger', () => {
 });
 
 describe('reviewed request metadata regressions', () => {
-  it.each(['messages', 'bedrock', 'ollama', undefined] as const)(
+  it.each(['messages', 'bedrock'] as const)(
+    'labels %s thinking as part of the reported output total',
+    (protocol) => {
+      const detail = requestDetail({
+        ...record(1),
+        usage: { protocol, usage: { output: 3724, reasoning: 1759, source: 'reported' } },
+      });
+      const tokens = detailGroup(detail, 'Tokens');
+      const values = detailValues(tokens);
+      expect(values.Output).toBe((3724).toLocaleString());
+      expect(values['Thinking · included']).toBe((1759).toLocaleString());
+      const thinking = [...tokens.querySelectorAll<HTMLElement>('dl > div')].find(
+        (tile) => tile.querySelector('dt')?.textContent === 'Thinking · included',
+      );
+      expect(thinking?.title).toBe('Already included in output');
+    },
+  );
+  it.each(['ollama', undefined] as const)(
     'keeps %s thinking detail semantics neutral',
     (protocol) => {
       const detail = requestDetail({

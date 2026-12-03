@@ -1,0 +1,299 @@
+.frame-markup {
+  width: max(24rem, var(--markup-frame-width));
+  max-width: 100%;
+  min-width: 0;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.frame-markup-head,
+.frame-markup-history,
+.frame-markup-mode,
+.frame-markup-tools,
+.frame-markup-confirm {
+  display: flex;
+  align-items: center;
+}
+
+.frame-markup-head {
+  gap: 0.25rem;
+  padding-inline: 0.5rem 0.25rem;
+  color: var(--text-muted);
+}
+
+.frame-markup-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.frame-markup svg {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+}
+
+.frame-markup button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  min-height: 36px;
+  min-width: 36px;
+  padding-inline: 0.5rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.frame-markup button:is(:disabled, [aria-disabled='true']) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .frame-markup button:where(:not(:disabled, [aria-disabled='true'])):hover {
+    background: var(--surface-2);
+  }
+}
+
+.frame-markup button:is([aria-pressed='true'], [aria-expanded='true']) {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+
+.frame-markup :is(button, canvas):focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
+.frame-markup-undo-icon {
+  transform: scaleX(-1);
+}
+
+.frame-markup-stage {
+  display: flex;
+  justify-content: center;
+  background: var(--bg);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.frame-markup-bitmap {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+  width: min(
+    var(--markup-frame-width),
+    calc(
+      var(--frame-markup-max-height, max(104px, var(--app-height, 100dvh) - 174px)) *
+        var(--markup-frame-ratio)
+    )
+  );
+}
+
+.frame-markup-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: none;
+}
+
+@media (any-hover: hover) and (any-pointer: fine) {
+  .frame-markup-canvas[data-tool='pen'] {
+    /* A 16px graphite nib with a light rim; the writing tip is the hotspot. */
+    cursor:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='M2 14l1.1-3.3L11.9 2a1.35 1.35 0 0 1 1.9 1.9L5.1 12.7Z' fill='%23464b50' stroke='white' stroke-width='1' stroke-linejoin='round'/%3E%3C/svg%3E")
+        2 14,
+      crosshair;
+  }
+
+  .frame-markup-canvas[data-tool='text'] {
+    cursor: text;
+  }
+}
+
+.frame-markup-target {
+  display: none;
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1px solid #141b1c;
+  background: var(--markup-ink);
+  box-shadow: 0 0 0 1px white;
+  pointer-events: none;
+}
+
+.frame-markup-canvas:focus-visible + .frame-markup-target {
+  display: block;
+}
+
+.frame-markup-label {
+  position: absolute;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 55%);
+  font-family: system-ui, sans-serif;
+  font-size: calc(var(--markup-label-font) * var(--markup-text-scale));
+  font-weight: 600;
+  line-height: calc(var(--markup-label-leading) * var(--markup-text-scale));
+}
+
+.frame-markup-label:focus-within {
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 90%);
+}
+
+.frame-markup-label textarea,
+.frame-markup-mirror {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+  padding: calc(var(--markup-label-pad) * var(--markup-text-scale));
+  border: 0;
+  font: inherit;
+  letter-spacing: normal;
+  text-align: left;
+  direction: ltr;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  tab-size: 1;
+}
+
+.frame-markup-mirror {
+  display: block;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.frame-markup-label textarea {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  resize: none;
+  background: transparent;
+  color: var(--markup-ink);
+  caret-color: currentcolor;
+  user-select: text;
+  -webkit-user-select: text;
+  scrollbar-width: none;
+
+  /* The whole lane draws the focus outline, not the textarea inside it. */
+  outline: 0;
+}
+
+.frame-markup-tools,
+.frame-markup-confirm {
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.375rem 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+/* Pen and Text are modes; the colour is a separate setting. */
+.frame-markup-mode {
+  gap: 0.25rem;
+}
+
+.frame-markup-mode button[aria-pressed='true'] {
+  border-color: var(--state-current-border);
+  background: var(--surface-3);
+  font-weight: 600;
+}
+
+.frame-markup-palette {
+  position: relative;
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: 0.25rem;
+}
+
+.frame-markup-swatch::before {
+  content: '';
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid rgb(0 0 0 / 30%);
+  background: var(--markup-ink);
+}
+
+.frame-markup-colors:not([hidden]) {
+  display: flex;
+  position: absolute;
+  z-index: var(--z-local-control, 1);
+  bottom: calc(100% + 0.25rem);
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  padding: 0.125rem;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-strong);
+}
+
+.frame-markup-swatch[aria-pressed='true']::before {
+  outline: 1px solid var(--text);
+  outline-offset: 2px;
+}
+
+.frame-markup .frame-markup-add {
+  margin-inline-start: auto;
+  background: var(--accent);
+  color: var(--btn-accent-text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.frame-markup .frame-markup-add:hover:not(:disabled, [aria-disabled='true']) {
+  background: var(--accent-hover);
+}
+
+.frame-markup-hint {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.frame-markup-confirm strong {
+  margin-inline-end: auto;
+  font-weight: 600;
+}
+
+.frame-markup-confirm button {
+  border-color: var(--border-strong);
+}
+
+.frame-markup-error,
+.frame-markup .frame-markup-discard {
+  color: var(--error-text);
+}
+
+.frame-markup-error {
+  margin: 0;
+  padding: 0.375rem 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.frame-markup-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (any-pointer: coarse) {
+  .frame-markup button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

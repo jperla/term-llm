@@ -132,6 +132,33 @@ it.each([
   }
 });
 
+it('sends a pre-materialized legacy frame without reading the draft blob store', async () => {
+  const open = vi.spyOn(indexedDB, 'open');
+  const store = new AppStore(testConfig);
+  const text = 'Video frame: flight.webm at 00:03.700 of 00:08.000';
+  const dataURL = 'data:image/png;base64,AAH/';
+  try {
+    await expect(
+      store.composer.attachmentInputs([
+        {
+          name: 'flight.png',
+          type: 'image/png',
+          status: 'ready',
+          frameCaption: text,
+          blobRef: 'saved-frame',
+          dataURL,
+        },
+      ]),
+    ).resolves.toEqual([
+      { type: 'input_text', text },
+      { type: 'input_image', image_url: dataURL, filename: 'flight.png' },
+    ]);
+    expect(open).not.toHaveBeenCalled();
+  } finally {
+    store.dispose();
+  }
+});
+
 it.each([
   ['archive.zip', 'application/zip'],
   ['unknown.weird', ''],

@@ -52,21 +52,16 @@ export async function steer(
   };
   actions.setSteering([...actions.steering.value, entry]);
   try {
-    const attachmentParts = await Promise.all(
-      attachments.map((attachment) => actions.composer.attachmentInput(attachment)),
-    );
-    const contentParts = options.contentParts?.length
-      ? [...options.contentParts, ...(value ? [{ type: 'input_text', text: value }] : [])]
-      : [...attachmentParts, ...(value ? [{ type: 'input_text', text: value }] : [])];
+    const attachmentParts = await actions.composer.attachmentInputs(attachments);
+    const parts = options.contentParts?.length ? options.contentParts : attachmentParts;
+    const contentParts = [...parts, ...(value ? [{ type: 'input_text', text: value }] : [])];
     const run = actions.runs.peek()[session.id]?.run;
     const responseId = run?.responseId || session.activeResponseId;
     await actions.services.endpoints.interrupt(
       session.id,
       {
         message: displayContent,
-        ...(options.contentParts?.length || attachmentParts.length
-          ? { content: contentParts }
-          : {}),
+        ...(parts.length ? { content: contentParts } : {}),
         steering_id: id,
         client_message_id: id,
         ...(responseId ? { expected_response_id: responseId } : {}),

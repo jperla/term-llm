@@ -7,10 +7,10 @@ import {
   isNativeImageType,
   type AttachmentPolicy,
 } from '../domain/attachments';
-import type { DraftBlobStore } from '../platform/draft-blobs';
 import { readDrafts, saveDraft, type DraftMessage } from '../platform/storage';
 import { errorMessage } from '../domain/text';
 import type { AppStoreServices } from './app-store-services';
+import type { ComposerAttachmentFiles } from './composer-attachment-files';
 import { uuid } from './store-utils';
 
 type ComposerOwner = 'draft' | 'session';
@@ -50,12 +50,10 @@ export class ComposerStore {
    */
   readonly unsentNewChats = signal<DraftMessage[]>([]);
 
-  // A text-only conversation never opens IndexedDB or loads the blob helpers.
-  private draftBlobs?: DraftBlobStore;
+  // A text-only conversation never loads attachment code or opens the blob DB.
+  private attachmentFiles?: ComposerAttachmentFiles;
   private readonly attachmentGenerations = new Map<string, number>();
   private readonly uploadAborts = new Map<string, AbortController>();
-  private readonly uploadQueue: Array<() => void> = [];
-  private activeUploads = 0;
   private currentDraftRev = 0;
   private newDraftID: string;
   private requestedDraftID = '';
@@ -375,10 +373,21 @@ export class ComposerStore {
       );
   }
 
-  private async attachmentStorage() {
-    const { DraftBlobStore, blobChecksum, blobToDataURL } = await import('../platform/draft-blobs');
+  private async loadAttachmentFiles(): Promise<ComposerAttachmentFiles> {
+    if (this.attachmentFiles) return this.attachmentFiles;
+    const [{ ComposerAttachmentFiles }, blobs] = await Promise.all([
+      import('./composer-attachment-files'),
+      import('../platform/draft-blobs'),
+    ]);
     if (this.services.isDisposed) throw new DOMException('Composer closed', 'AbortError');
-    return { storage: (this.draftBlobs ??= new DraftBlobStore()), blobChecksum, blobToDataURL };
+    return (this.attachmentFiles ??= new ComposerAttachmentFiles(
+      blobs,
+      this,
+      this.host.linkedDevicesMode,
+      this.services.endpoints,
+      () => this.uploadScope(),
+      (id, patch) => this.updateAttachment(id, patch),
+    ));
   }
 
   async attachmentInput(attachment: Attachment): Promise<Record<string, unknown>> {
@@ -391,12 +400,10 @@ export class ComposerStore {
         throw new Error(`${attachment.name} must finish uploading to this node before sending.`);
       return { type: 'input_upload', upload_id: attachment.uploadId };
     }
+    // Already-materialized inputs do not need the file module or blob storage.
     let data = attachment.dataURL;
-    if (!data && attachment.blobRef) {
-      const { storage, blobToDataURL } = await this.attachmentStorage();
-      const record = await storage.get(attachment.blobRef);
-      if (record) data = await blobToDataURL(record.blob);
-    }
+    if (!data && attachment.blobRef)
+      data = await (await this.loadAttachmentFiles()).readDataURL(attachment.blobRef);
     data ||= attachment.url;
     if (!data) throw new Error(`Could not materialize ${attachment.name}`);
     if (isNativeImageType(attachment.type))
@@ -411,9 +418,20 @@ export class ComposerStore {
     return { type: 'input_file', file_data: data, filename: attachment.name };
   }
 
-  addAttachments(files: FileList | File[]): void {
-    if (!this.attachmentsAllowed.peek()) return;
-    let count = this.attachments.peek().length;
+  attachmentInputs(attachments: Attachment[]): Promise<Record<string, unknown>[]> {
+    return Promise.all(
+      attachments.flatMap((attachment) => {
+        const part = this.attachmentInput(attachment);
+        const text = attachment.frameCaption;
+        return text ? [{ type: 'input_text', text }, part] : [part];
+      }),
+    );
+  }
+
+  addAttachments(files: FileList | File[], frameCaption?: string): number {
+    if (!this.attachmentsAllowed.peek()) return 0;
+    const existing = this.attachments.peek().length;
+    let count = existing;
     for (const file of Array.from(files)) {
       const validation = validateAttachmentFile(file, count, this.attachmentPolicy.peek());
       if (validation) {
@@ -432,196 +450,67 @@ export class ComposerStore {
         draftId: this.storageId(),
         ...(this.attachmentPolicy.peek().uploadRefs ? { uploadScope: this.uploadScope() } : {}),
       };
+      if (frameCaption) attachment.frameCaption = frameCaption;
       this.attachments.value = [...this.attachments.peek(), attachment];
       void this.prepareAttachment(attachment);
     }
+    return count - existing;
   }
 
   private uploadScope(): string {
     return `${location.origin}|${this.services.config.prefix}|${this.services.config.hub?.nodeId || ''}`;
   }
 
-  /** Only actual upload requests hold a slot; 100% bytes is not completion until 201. */
-  private uploadBlob(
-    blob: Blob,
-    attachment: Attachment,
-    controller: AbortController,
-  ): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const start = () => {
-        if (controller.signal.aborted) {
-          reject(controller.signal.reason);
-          return;
-        }
-        if (!this.attachmentsAllowed.peek()) {
-          reject(new Error('This linked device does not support uploads.'));
-          return;
-        }
-        const upload = this.host.linkedDevicesMode.peek()
-          ? this.services.endpoints.uploadLinkedAttachment
-          : this.services.endpoints.uploadAttachment;
-        this.activeUploads += 1;
-        void upload(blob, attachment.name, {
-          signal: controller.signal,
-          onProgress: (loaded, total) => {
-            if (!controller.signal.aborted)
-              this.updateAttachment(attachment.id!, {
-                progress: Math.min(0.99, loaded / (total || blob.size || 1)),
-              });
-          },
-        })
-          .then((result) => {
-            if (!/^upl_[A-Za-z0-9_-]{43}$/.test(result.upload_id))
-              throw new Error('Server returned an invalid upload ID.');
-            resolve(result.upload_id);
-          })
-          .catch(reject)
-          .finally(() => {
-            this.activeUploads -= 1;
-            this.drainUploads();
-          });
-      };
-      controller.signal.addEventListener(
-        'abort',
-        () => {
-          const index = this.uploadQueue.indexOf(start);
-          if (index >= 0) this.uploadQueue.splice(index, 1);
-          reject(controller.signal.reason || new DOMException('Upload cancelled', 'AbortError'));
-        },
-        { once: true },
-      );
-      this.uploadQueue.push(start);
-      this.drainUploads();
-    });
-  }
-
-  private drainUploads(): void {
-    while (this.activeUploads < 2 && this.uploadQueue.length) this.uploadQueue.shift()!();
-  }
-
-  private async prepareAttachment(attachment: Attachment, restoredBlob?: Blob): Promise<void> {
-    if (!attachment.id || (!attachment.file && !restoredBlob)) return;
-    const attachmentId = attachment.id;
-    const draftId = attachment.draftId || this.storageId();
-    const generation = (this.attachmentGenerations.get(attachmentId) || 0) + 1;
-    this.attachmentGenerations.set(attachmentId, generation);
-    const owns = (): boolean =>
+  private attachmentOwner(id: string, draftId: string) {
+    const generation = (this.attachmentGenerations.get(id) || 0) + 1;
+    this.attachmentGenerations.set(id, generation);
+    return () =>
       !this.services.isDisposed &&
       this.storageId() === draftId &&
-      this.attachmentGenerations.get(attachmentId) === generation &&
-      this.attachments.peek().some((entry) => entry.id === attachmentId);
-    this.uploadAborts.get(attachmentId)?.abort();
-    const controller = new AbortController();
-    this.uploadAborts.set(attachmentId, controller);
-    const source = restoredBlob || attachment.file!;
-    if (attachment.previewURL?.startsWith('blob:')) URL.revokeObjectURL(attachment.previewURL);
-    this.updateAttachment(attachmentId, { previewURL: undefined });
-    let previewURL = '';
-    const revokePreview = () => {
-      if (previewURL) URL.revokeObjectURL(previewURL);
-      previewURL = '';
-    };
-    controller.signal.addEventListener('abort', revokePreview, { once: true });
-    try {
-      const refs = this.attachmentPolicy.peek().uploadRefs;
-      const { storage, blobChecksum, blobToDataURL } = await this.attachmentStorage();
-      if (!owns()) return;
-      const dataURL = refs ? undefined : await blobToDataURL(source);
-      if (!owns()) return;
-      if (!refs) this.updateAttachment(attachmentId, { progress: 0.5 });
-      let width: number | undefined;
-      let height: number | undefined;
-      if (isNativeImageType(source.type)) {
-        previewURL = URL.createObjectURL(source);
-        const dimensions = await new Promise<{ width: number; height: number }>(
-          (resolve, reject) => {
-            const image = new Image();
-            const cancelled = () => {
-              image.onload = null;
-              image.onerror = null;
-              image.src = '';
-              reject(
-                controller.signal.reason || new DOMException('Attachment cancelled', 'AbortError'),
-              );
-            };
-            controller.signal.addEventListener('abort', cancelled, { once: true });
-            image.onload = () => {
-              controller.signal.removeEventListener('abort', cancelled);
-              resolve({ width: image.naturalWidth, height: image.naturalHeight });
-            };
-            image.onerror = () => {
-              controller.signal.removeEventListener('abort', cancelled);
-              reject(new Error(`Could not decode ${attachment.name} as an image.`));
-            };
-            image.src = previewURL;
-          },
-        );
-        width = dimensions.width;
-        height = dimensions.height;
-      }
-      const checksum = await blobChecksum(source);
-      if (!owns()) {
-        if (previewURL) URL.revokeObjectURL(previewURL);
-        return;
-      }
-      await storage.put({
-        id: attachmentId,
-        draftId,
-        blob: source,
-        mime: source.type,
-        size: source.size,
-        checksum,
-        updated: Date.now(),
-      });
-      if (!owns()) {
-        if (previewURL) URL.revokeObjectURL(previewURL);
-        return;
-      }
-      // Persist the local original before starting the remote transfer, so a
-      // reload or failed upload can retry from IndexedDB without the File object.
-      this.updateAttachment(attachmentId, {
-        blobRef: attachmentId,
-        checksum,
-        ...(refs ? { uploadScope: this.uploadScope() } : {}),
-      });
-      this.persist();
-      const uploadId = refs
-        ? attachment.uploadId && attachment.uploadScope === this.uploadScope()
-          ? attachment.uploadId
-          : await this.uploadBlob(source, attachment, controller)
+      this.attachmentGenerations.get(id) === generation
+        ? this.attachments.peek().find((entry) => entry.id === id)
         : undefined;
-      if (!owns()) {
-        if (previewURL) URL.revokeObjectURL(previewURL);
-        return;
-      }
-      this.updateAttachment(attachmentId, {
-        ...(uploadId ? { uploadId, uploadScope: this.uploadScope() } : {}),
-        dataURL,
-        previewURL: previewURL || undefined,
-        width,
-        height,
-        checksum,
-        blobRef: attachment.id,
-        status: 'ready',
-        progress: 1,
-        error: '',
+  }
+
+  private async prepareAttachment(attachment: Attachment): Promise<void> {
+    const { id } = attachment;
+    if (!id) return;
+    // Only this selection or explicit retry authorizes uploading these bytes.
+    const refs = !!this.attachmentPolicy.peek().uploadRefs;
+    const draftId = attachment.draftId || this.storageId();
+    const owner = this.attachmentOwner(id, draftId);
+    this.uploadAborts.get(id)?.abort();
+    const controller = new AbortController();
+    this.uploadAborts.set(id, controller);
+    const current = () => (controller.signal.aborted ? undefined : owner());
+    if (attachment.previewURL?.startsWith('blob:')) URL.revokeObjectURL(attachment.previewURL);
+    this.updateAttachment(id, { previewURL: undefined });
+    try {
+      const files = await this.loadAttachmentFiles();
+      if (!current()) return;
+      const source = attachment.file || (await files.savedSource(attachment, draftId));
+      if (!current()) return;
+      await files.prepare({
+        attachment,
+        id,
+        draftId,
+        source,
+        refs,
+        signal: controller.signal,
+        current,
       });
-      this.persist();
     } catch (error) {
-      if (previewURL) URL.revokeObjectURL(previewURL);
-      if (!owns()) return;
-      this.updateAttachment(attachmentId, {
-        status: 'error',
-        error: errorMessage(error),
-        progress: 0,
-      });
+      if (!current()) return;
+      this.setAttachmentError(id, error);
       this.services.toast(error, 'error');
       this.persist();
     } finally {
-      controller.signal.removeEventListener('abort', revokePreview);
-      if (this.uploadAborts.get(attachmentId) === controller)
-        this.uploadAborts.delete(attachmentId);
+      if (this.uploadAborts.get(id) === controller) this.uploadAborts.delete(id);
     }
+  }
+
+  private setAttachmentError(id: string, error: unknown): void {
+    this.updateAttachment(id, { status: 'error', error: errorMessage(error), progress: 0 });
   }
 
   private updateAttachment(id: string, patch: Partial<Attachment>): void {
@@ -631,66 +520,21 @@ export class ComposerStore {
   }
 
   private async restoreAttachmentBlob(draftId: string, id: string, blobRef: string): Promise<void> {
-    const generation = (this.attachmentGenerations.get(id) || 0) + 1;
-    this.attachmentGenerations.set(id, generation);
-    const owns = (): boolean =>
-      !this.services.isDisposed &&
-      this.storageId() === draftId &&
-      this.attachmentGenerations.get(id) === generation &&
-      this.attachments.peek().some((entry) => entry.id === id);
+    const current = this.attachmentOwner(id, draftId);
     try {
-      const { storage } = await this.attachmentStorage();
-      const record = await storage.get(blobRef);
-      if (!owns()) return;
-      if (!record || record.draftId !== draftId) {
-        const attachment = this.attachments.peek().find((entry) => entry.id === id);
-        if (attachment?.uploadId && attachment.uploadScope === this.uploadScope()) {
-          this.updateAttachment(id, { status: 'ready', progress: 1, error: '' });
-          return;
-        }
-        if (this.attachmentPolicy.peek().uploadRefs || attachment?.uploadScope) {
-          this.updateAttachment(id, {
-            status: 'error',
-            progress: 0,
-            error: 'Local attachment unavailable; reselect the file before sending.',
-          });
-          this.persist();
-          return;
-        }
-        // Preserve the legacy behavior for old inline drafts only.
-        this.attachmentGenerations.set(id, generation + 1);
-        this.attachments.value = this.attachments.peek().filter((entry) => entry.id !== id);
-        this.persist();
-        return;
-      }
-      const previewURL = isNativeImageType(record.mime)
-        ? URL.createObjectURL(record.blob)
-        : undefined;
-      if (!owns()) {
-        if (previewURL) URL.revokeObjectURL(previewURL);
-        return;
-      }
-      const attachment = this.attachments.peek().find((entry) => entry.id === id)!;
-      const needsUpload =
-        this.attachmentPolicy.peek().uploadRefs &&
-        (!attachment.uploadId || attachment.uploadScope !== this.uploadScope());
-      this.updateAttachment(id, {
-        file: record.blob,
-        previewURL,
-        status: needsUpload ? 'error' : 'ready',
-        progress: needsUpload ? 0 : 1,
-        error: needsUpload ? 'Upload not completed. Retry to upload this saved attachment.' : '',
-      });
+      const files = await this.loadAttachmentFiles();
+      if (current()) await files.restore(draftId, id, blobRef, current);
     } catch (error) {
-      if (!owns()) return;
-      this.updateAttachment(id, { status: 'error', error: errorMessage(error), progress: 0 });
+      if (!current()) return;
+      this.setAttachmentError(id, error);
       this.services.toast(error, 'error');
     }
   }
 
   retryAttachment(id: string | undefined): void {
     if (!this.attachmentsAllowed.peek()) return;
-    const attachment = this.attachments.peek().find((entry) => entry.id === id);
+    const attachments = this.attachments.peek();
+    const attachment = attachments.find((entry) => entry.id === id);
     if (!attachment?.id || (!attachment.file && !attachment.blobRef)) return;
     const validation = validateAttachmentFile(
       {
@@ -698,70 +542,33 @@ export class ComposerStore {
         type: attachment.type,
         size: attachment.size || attachment.file?.size || 0,
       },
-      this.attachments.peek().filter((entry) => entry.id !== attachment.id).length,
+      attachments.length - 1,
       this.attachmentPolicy.peek(),
     );
     if (validation) {
-      this.updateAttachment(attachment.id, {
-        status: 'error',
-        error: validation.message,
-        progress: 0,
-      });
+      this.setAttachmentError(attachment.id, validation.message);
       this.services.toast(validation.message, 'error');
       return;
     }
     this.updateAttachment(attachment.id, { status: 'preparing', error: '', progress: 0 });
-    if (attachment.file) void this.prepareAttachment(attachment);
-    else {
-      const draftId = this.storageId();
-      const generation = this.attachmentGenerations.get(attachment.id);
-      void this.attachmentStorage()
-        .then(({ storage }) => storage.get(attachment.blobRef!))
-        .then((record) => {
-          if (
-            this.services.isDisposed ||
-            this.storageId() !== draftId ||
-            this.attachmentGenerations.get(attachment.id!) !== generation
-          )
-            return;
-          if (!record)
-            throw new Error(
-              `The saved original for ${attachment.name} is unavailable. Remove and select it again.`,
-            );
-          if (this.attachments.peek().some((entry) => entry.id === attachment.id))
-            return this.prepareAttachment(attachment, record.blob);
-        })
-        .catch((error) => {
-          if (
-            this.storageId() === draftId &&
-            this.attachmentGenerations.get(attachment.id!) === generation
-          )
-            this.updateAttachment(attachment.id!, {
-              status: 'error',
-              error: errorMessage(error),
-              progress: 0,
-            });
-        });
+    void this.prepareAttachment(attachment);
+  }
+
+  private releaseAttachment(id?: string, previewURL?: string): void {
+    if (id) {
+      this.uploadAborts.get(id)?.abort();
+      this.attachmentGenerations.set(id, (this.attachmentGenerations.get(id) || 0) + 1);
     }
+    if (previewURL?.startsWith('blob:')) URL.revokeObjectURL(previewURL);
   }
 
   private releaseAttachmentResources(attachments: Attachment[], _deleteBlobs: boolean): void {
-    for (const attachment of attachments) {
-      if (attachment.id) this.uploadAborts.get(attachment.id)?.abort();
-      if (attachment.id)
-        this.attachmentGenerations.set(
-          attachment.id,
-          (this.attachmentGenerations.get(attachment.id) || 0) + 1,
-        );
-      if (attachment.previewURL?.startsWith('blob:')) URL.revokeObjectURL(attachment.previewURL);
-    }
+    for (const { id, previewURL } of attachments) this.releaseAttachment(id, previewURL);
   }
 
   removeAttachment(id: string | undefined): void {
     const attachment = this.attachments.value.find((entry) => entry.id === id);
-    if (id) this.uploadAborts.get(id)?.abort();
-    if (id) this.attachmentGenerations.set(id, (this.attachmentGenerations.get(id) || 0) + 1);
-    if (attachment?.previewURL?.startsWith('blob:')) URL.revokeObjectURL(attachment.previewURL);
+    this.releaseAttachment(id, attachment?.previewURL);
     this.attachments.value = this.attachments.value.filter((entry) => entry.id !== id);
     this.persist();
   }
@@ -772,6 +579,6 @@ export class ComposerStore {
 
   dispose(): void {
     this.releaseAttachmentResources(this.attachments.peek(), false);
-    this.draftBlobs?.close();
+    this.attachmentFiles?.close();
   }
 }

@@ -1,7 +1,7 @@
 import '../styles/features/unconfirmed-sends.css';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import { useStore } from '../app/context';
-import { attachmentIconName } from '../domain/attachments';
+import { attachmentIconName } from '../domain/attachment-icons';
 import type { Attachment } from '../domain/types';
 import type { PendingIntent } from '../platform/storage';
 import { Icon } from './Icon';

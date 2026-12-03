@@ -1,8 +1,8 @@
+import { attachmentIconName } from './attachment-icons';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_ATTACHMENT_POLICY,
   attachmentAccept,
-  attachmentIconName,
   formatAttachmentSize,
   validateAttachmentFile,
 } from './attachments';

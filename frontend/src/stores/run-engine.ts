@@ -14,7 +14,7 @@ import {
   type ResponseProjection,
 } from '../domain/response';
 import { parsePendingToolCalls, type ClientToolOutputItem } from '../domain/client-tools';
-import { applyRuntimeToRequest, defaultProvider } from '../domain/runtime';
+import { applyRuntimeToRequest } from '../domain/runtime';
 import { errorMessage } from '../domain/text';
 import {
   mergeDurableProjection,
@@ -636,9 +636,7 @@ export class RunEngine {
     const sessionId = session.id;
     let attachmentParts: Record<string, unknown>[];
     try {
-      attachmentParts = await Promise.all(
-        attachments.map((entry) => this.composer.attachmentInput(entry)),
-      );
+      attachmentParts = await this.composer.attachmentInputs(attachments);
       // Draft MCP is promoted server-side when the response is admitted. Finish
       // any selection edit that already started before that admission, without
       // importing MCP for untouched drafts or ordinary sends.
@@ -721,11 +719,10 @@ export class RunEngine {
     const streamOwner = this.supervisors.begin(sessionId, run.responseId);
     this.composer.sendPending.value = false;
     let ownerID = sessionId;
-    const inputContent: unknown = options.contentParts?.length
-      ? [...options.contentParts, ...(inputText ? [{ type: 'input_text', text: inputText }] : [])]
-      : attachmentParts.length > 0
-        ? [...attachmentParts, ...(inputText ? [{ type: 'input_text', text: inputText }] : [])]
-        : inputText;
+    const parts = options.contentParts?.length ? options.contentParts : attachmentParts;
+    const inputContent: unknown = parts.length
+      ? [...parts, ...(inputText ? [{ type: 'input_text', text: inputText }] : [])]
+      : inputText;
     // Capture once for this human intent; unknown-outcome retries must not
     // acquire a newly enrolled device/window as their destination.
     const notificationOrigin =
@@ -885,13 +882,8 @@ export class RunEngine {
     if (!session.lastResponseId && session.worktreeDir)
       requestBody.worktree_dir = session.worktreeDir;
     if (!session.lastResponseId) requestBody.agent = effectiveAgent;
-    const selectedModel = this.runtime.models.value.find(
-      (entry) => entry.id === this.runtime.selectedModel.value,
-    );
-    const selectedProvider =
-      this.runtime.providers.value.find(
-        (entry) => entry.id === this.runtime.selectedProvider.value,
-      ) || defaultProvider(this.runtime.providers.value);
+    const targetProvider = this.runtime.selectedProvider.value || session.activeProvider || '';
+    const selectedProvider = this.runtime.providerFor(targetProvider);
     applyRuntimeToRequest(
       requestBody,
       {
@@ -905,9 +897,9 @@ export class RunEngine {
         model: this.runtime.selectedModel.value,
         effort: this.runtime.selectedEffort.value,
         reasoningMode: this.runtime.selectedReasoningMode.value,
-        fast: this.runtime.selectedFast.value,
+        speedTier: this.runtime.preferredSpeedTier.value,
       },
-      selectedModel,
+      (id) => this.runtime.modelFor(selectedProvider?.id || targetProvider, id),
       selectedProvider,
     );
     const clientTools = this.host.clientTools.definitions(session.id);

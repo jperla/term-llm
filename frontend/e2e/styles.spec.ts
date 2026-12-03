@@ -30,6 +30,8 @@ function markdownRenderer(): string {
     write: false,
     format: 'iife',
     globalName: 'markdownFixture',
+    // Bundle Vite's SVG URL imports without emitting assets for this serverless fixture.
+    loader: { '.svg': 'dataurl' },
     external: ['./rich-highlight', './rich-katex'],
   }).outputFiles[0].text;
 }

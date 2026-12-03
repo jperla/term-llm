@@ -15,6 +15,7 @@ import (
 	"github.com/term-llm/term-llm/internal/llm/core"
 	"github.com/term-llm/term-llm/internal/llm/providers/anthropic"
 	"github.com/term-llm/term-llm/internal/llm/providers/clibin"
+	"github.com/term-llm/term-llm/internal/llm/providers/gemini"
 	"github.com/term-llm/term-llm/internal/llm/providers/ollama"
 	"github.com/term-llm/term-llm/internal/llm/providers/opencompat"
 	"github.com/term-llm/term-llm/internal/llm/providers/responsesproviders"
@@ -27,6 +28,7 @@ type Options struct {
 	Provider   string
 	JSON       bool
 	Refresh    bool
+	Stale      bool
 	LoadConfig func() (*config.Config, error)
 }
 
@@ -81,7 +83,7 @@ func (o *Options) Run(cmd *cobra.Command, args []string) error {
 
 	// Get provider config - handle built-in providers that may not be explicitly configured
 	providerCfg, configured := cfg.Providers[providerName]
-	if configured {
+	if configured && !o.Stale {
 		if err := cfg.ResolveProviderCredentials(providerName); err != nil {
 			return fmt.Errorf("provider %q: %w", providerName, err)
 		}
@@ -91,19 +93,17 @@ func (o *Options) Run(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Infer provider type - only use config type if provider is configured
-	var providerType config.ProviderType
-	if configured {
-		providerType = config.InferProviderType(providerName, providerCfg.Type)
-	} else {
-		providerType = config.InferProviderType(providerName, "")
-	}
+	providerType := config.InferProviderType(providerName, providerCfg.Type)
 	if err := config.ValidateProviderCompatibility(providerName, &providerCfg); err != nil {
 		return err
 	}
 
 	if o.Refresh && providerType != config.ProviderTypeChatGPT {
 		return fmt.Errorf("--refresh is only supported for ChatGPT model listings")
+	}
+
+	if o.Stale {
+		return o.runStale(cfg, providerName, providerType)
 	}
 
 	handled, err := handleUnsupportedModelListProvider(cfg, providerName, providerType, configured, o.JSON)
@@ -144,6 +144,26 @@ func (o *Options) Run(cmd *cobra.Command, args []string) error {
 		}
 		return fmt.Errorf("failed to list models: %w", err)
 	}
+	return o.writeModels(cfg, providerName, providerType, models)
+}
+
+func (o *Options) runStale(cfg *config.Config, providerName string, providerType config.ProviderType) error {
+	if providerType != config.ProviderTypeGemini {
+		return fmt.Errorf("--stale is only supported for Gemini model listings")
+	}
+	ids := llm.ModelIDsForConfiguredProvider(cfg, providerName)
+	if len(ids) == 0 {
+		return fmt.Errorf("no local Gemini models for %s; run without --stale to query the models API", providerName)
+	}
+	models := make([]core.ModelInfo, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, core.ModelInfo{ID: id, InputPrice: -1, OutputPrice: -1, ReasoningEfforts: gemini.ReasoningEfforts(id)})
+	}
+	fmt.Fprintln(os.Stderr, "Using local Gemini discovery (configured, cached, or built-in IDs); availability not verified.")
+	return o.writeModels(cfg, providerName, providerType, models)
+}
+
+func (o *Options) writeModels(cfg *config.Config, providerName string, providerType config.ProviderType, models []core.ModelInfo) error {
 	models = llm.ProviderModelsForDiscovery(cfg, providerName, models)
 
 	if len(models) == 0 {
@@ -202,7 +222,14 @@ var modelListerConstructors = map[providerspec.ModelListing]modelListerConstruct
 		return clibin.NewAgyBinProvider(providerCfg.Model, providerCfg.Env), nil
 	},
 	providerspec.ModelListingClaudeBin: func(providerName string, providerType config.ProviderType, providerCfg config.ProviderConfig, configured bool) (ModelLister, error) {
-		return liveCLIBinModelLister{list: clibin.NewClaudeBinProvider(providerCfg.Model, providerCfg.Env).ListModels, providerName: providerName}, nil
+		lister := liveCLIBinModelLister{list: clibin.NewClaudeBinProvider(providerCfg.Model, providerCfg.Env).ListModels, providerName: providerName}
+		if root := clibin.ClaudeBinProxyRoot(providerCfg.Env); root != "" {
+			lister.cached = func() []core.ModelInfo {
+				models, _, _ := clibin.CachedDelegatedClaudeBinModels(root)
+				return models
+			}
+		}
+		return lister, nil
 	},
 	providerspec.ModelListingVibeBin: func(providerName string, providerType config.ProviderType, providerCfg config.ProviderConfig, configured bool) (ModelLister, error) {
 		return liveCLIBinModelLister{list: clibin.NewVibeBinProvider(providerCfg.Model, providerCfg.Env).ListModels, providerName: providerName}, nil
@@ -268,12 +295,20 @@ func newAnthropicModelLister(providerCfg config.ProviderConfig) (ModelLister, er
 type liveCLIBinModelLister struct {
 	list         func(context.Context) ([]core.ModelInfo, error)
 	providerName string
+	cached       func() []core.ModelInfo
 }
 
 func (l liveCLIBinModelLister) ListModels(ctx context.Context) ([]core.ModelInfo, error) {
 	models, err := l.list(ctx)
 	if err == nil {
 		return models, nil
+	}
+	if l.cached != nil {
+		if models := l.cached(); len(models) > 0 {
+			fmt.Fprintf(os.Stderr, "Warning: %v; showing the last known model list\n\n", err)
+			return models, nil
+		}
+		return nil, err
 	}
 	ids := llm.DedupeEffortVariantsForProvider(l.providerName, llm.ResolveProviderModelIDs(l.providerName))
 	if len(ids) == 0 {
@@ -326,6 +361,7 @@ func newGrokModelLister(model, baseURL string) (ModelLister, error) {
 
 // apiKeyModelListers retain provider-specific endpoint and error semantics.
 var apiKeyModelListers = map[config.ProviderType]func(config.ProviderConfig) (ModelLister, error){
+	config.ProviderTypeGemini: newGeminiModelLister,
 	config.ProviderTypeOpenAI: func(providerCfg config.ProviderConfig) (ModelLister, error) {
 		apiKey, err := requiredModelListAPIKey(providerCfg.ResolvedAPIKey, "OPENAI_API_KEY", "openai")
 		if err != nil {
@@ -461,45 +497,46 @@ func printModelList(providerName string, providerType config.ProviderType, model
 	providerHasPricing := providerHasModelPricing(providerType)
 
 	for _, m := range models {
-		if m.DisplayName != "" {
-			fmt.Printf("  %s (%s)", m.ID, m.DisplayName)
-		} else {
-			fmt.Printf("  %s", m.ID)
-		}
-
-		// Show input limit if known
-		if providerType == config.ProviderTypeChatGPT {
-			fmt.Print(" " + chatGPTContextSummary(m))
-		} else if ctxStr := llm.FormatTokenCount(m.InputLimit); ctxStr != "" {
-			fmt.Printf(" [%s input]", ctxStr)
-		}
-		if len(m.ReasoningEfforts) > 0 {
-			fmt.Printf(" (effort: %s)", strings.Join(m.ReasoningEfforts, ", "))
-		}
-
-		// Show pricing info only if provider returns it
-		if providerHasPricing {
-			if m.InputPrice < 0 || m.OutputPrice < 0 {
-				fmt.Printf(" [pricing unknown]")
-			} else if m.InputPrice == 0 && m.OutputPrice == 0 {
-				fmt.Printf(" [FREE]")
-			} else {
-				fmt.Printf(" [$%.2f/$%.2f per 1M tokens]", m.InputPrice, m.OutputPrice)
-			}
-		}
-		fmt.Println()
-		if providerType == config.ProviderTypeChatGPT {
-			if detail := chatGPTContextReserveSummary(m); detail != "" {
-				fmt.Printf("    %s\n", detail)
-			}
-		}
+		printModelRow(providerType, m, providerHasPricing)
 	}
-
 	fmt.Printf("\nTo use a model, add to your config:\n")
 	fmt.Printf("  providers:\n    %s:\n", providerName)
-	fmt.Printf("    model: <model-name>\n")
-
+	fmt.Printf("      model: <model-name>\n")
+	if providerType == config.ProviderTypeChatGPT {
+		printChatGPTSpeedExamples(providerName, models)
+	}
 	return nil
+}
+
+func printModelRow(providerType config.ProviderType, m core.ModelInfo, providerHasPricing bool) {
+	if m.DisplayName != "" {
+		fmt.Printf("  %s (%s)", m.ID, m.DisplayName)
+	} else {
+		fmt.Printf("  %s", m.ID)
+	}
+	if providerType == config.ProviderTypeChatGPT {
+		fmt.Print(" " + chatGPTContextSummary(m))
+	} else if ctxStr := llm.FormatTokenCount(m.InputLimit); ctxStr != "" {
+		fmt.Printf(" [%s input]", ctxStr)
+	}
+	if len(m.ReasoningEfforts) > 0 {
+		fmt.Printf(" (effort: %s)", strings.Join(m.ReasoningEfforts, ", "))
+	}
+	if providerType == config.ProviderTypeChatGPT {
+		printChatGPTSpeed(m)
+		return
+	}
+	if providerHasPricing {
+		switch {
+		case m.InputPrice < 0 || m.OutputPrice < 0:
+			fmt.Print(" [pricing unknown]")
+		case m.InputPrice == 0 && m.OutputPrice == 0:
+			fmt.Print(" [FREE]")
+		default:
+			fmt.Printf(" [$%.2f/$%.2f per 1M tokens]", m.InputPrice, m.OutputPrice)
+		}
+	}
+	fmt.Println()
 }
 
 // printStaticModels prints a static list of models for providers without a ListModels API

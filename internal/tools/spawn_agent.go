@@ -57,6 +57,7 @@ type SpawnAgentResult struct {
 	Status       string    `json:"status,omitempty"`
 	Resumable    bool      `json:"resumable"`
 	Next         string    `json:"next,omitempty"`
+	Notice       string    `json:"notice,omitempty"` // Ignored-argument guidance
 	TurnsUsed    int       `json:"turns_used,omitempty"`
 	LastActivity time.Time `json:"last_activity,omitempty"`
 	CurrentTool  string    `json:"current_tool,omitempty"`
@@ -364,7 +365,7 @@ Guidelines:
 					"maximum":     3600,
 				},
 				"wait":             map[string]any{"type": "integer", "description": "Seconds to wait before detaching; 0 returns immediately (default 300)", "minimum": 0, "maximum": 3600},
-				"notify_when_done": map[string]any{"type": "boolean", "description": "Wake the original parent agent loop when the child finishes; requires a supported persistent host session"},
+				"notify_when_done": map[string]any{"type": "boolean", "description": "Wake the parent agent loop as soon as this child finishes; web host only, ignored elsewhere"},
 				"cwd":              map[string]any{"type": "string", "description": "Optional existing child working directory; relative paths resolve against the parent's current working directory. Access still requires normal workspace approval."},
 				"model": map[string]any{
 					"type":        "string",
@@ -561,15 +562,13 @@ func (t *SpawnAgentTool) Execute(ctx context.Context, args json.RawMessage) (cor
 		return spawnAgentErrorOutput(t.formatError(ErrInvalidParams, cwdErr.Error()), false), nil
 	}
 	origin := t.trustedCompletionOrigin(ctx)
-	if a.NotifyWhenDone && origin == "" {
-		return spawnAgentErrorOutput(t.formatError(ErrInvalidParams, "notify_when_done requires a persistent web parent session with loop reactivation"), false), nil
-	}
+	ignoreNotify := a.NotifyWhenDone && origin == ""
 	callID := core.CallIDFromContext(ctx)
 	executionCallback := SubagentEventCallbackFromContext(ctx)
 	cb := func(eventCallID string, event SubagentEvent) {
 		emitExecutionSubagentEvent(executionCallback, callID, eventCallID, event)
 	}
-	initial := session.AgentRun{Model: strings.TrimSpace(t.config.AgentModels[a.AgentName]), BaseDir: baseDir, NotifyWhenDone: a.NotifyWhenDone, NotifyOrigin: origin}
+	initial := session.AgentRun{Model: strings.TrimSpace(t.config.AgentModels[a.AgentName]), BaseDir: baseDir, NotifyWhenDone: a.NotifyWhenDone && !ignoreNotify, NotifyOrigin: origin}
 	entry, startErr := t.manager.start(ctx, a.AgentName, a.Prompt, requestedModel, callID, cb, t.GetEventCallback(), runner, currentDepth+1, false, "", initial)
 	if startErr != nil {
 		return spawnAgentErrorOutput(t.formatError(ErrExecutionFailed, startErr.Error()), false), nil
@@ -599,7 +598,18 @@ func (t *SpawnAgentTool) Execute(ctx context.Context, args json.RawMessage) (cor
 	if sessionless {
 		out = withoutLifecycleHints(out)
 	}
-	return out, nil
+	return withIgnoredNotifyNotice(out, ignoreNotify && !sessionless && !agentTerminal(record.Status)), nil
+}
+
+// withIgnoredNotifyNotice: an unsupported notify_when_done never blocks spawn.
+func withIgnoredNotifyNotice(out core.ToolOutput, detached bool) core.ToolOutput {
+	var result SpawnAgentResult
+	if !detached || json.Unmarshal([]byte(out.Content), &result) != nil {
+		return out
+	}
+	result.Notice = "notify_when_done was ignored; use wait_agent if you need this result"
+	out.Content = marshalAgentResult(result)
+	return out
 }
 
 // resolveAgentCWD snapshots the parent's actual directory before launch. An
